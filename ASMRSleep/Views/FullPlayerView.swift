@@ -518,7 +518,11 @@ struct FullPlayerView: View {
             }
         } label: {
             HStack(spacing: 4) {
-                if engine.activeAudioSource.isLossless {
+                if engine.isSwitchingAudioFormat {
+                    ProgressView()
+                        .scaleEffect(0.65)
+                        .tint(.white)
+                } else if engine.activeAudioSource.isLossless {
                     Image(systemName: "waveform")
                         .font(.system(size: 10, weight: .bold))
                 }
@@ -570,7 +574,21 @@ struct FullPlayerView: View {
                     Section {
                         VStack(alignment: .leading, spacing: 10) {
                             HStack {
-                                Text("音畫同步微調")
+                                Text("自動波形對齊 (\(engine.activeAudioSource.shortBadge))")
+                                    .font(.subheadline.weight(.medium))
+                                Spacer()
+                                if engine.isAligningTracks {
+                                    ProgressView()
+                                        .scaleEffect(0.75)
+                                } else {
+                                    Text(String(format: "%+.2f 秒", engine.currentAutoAlignment.offset))
+                                        .font(.subheadline.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+
+                            HStack {
+                                Text("手動音畫微調")
                                     .font(.subheadline.weight(.medium))
                                 Spacer()
                                 Text(String(format: "%+.2f 秒", engine.videoSyncOffset))
@@ -589,7 +607,16 @@ struct FullPlayerView: View {
                             .controlSize(.small)
                             .font(.caption2.monospacedDigit())
 
-                            Text("系統已自動補償藍牙耳機延遲。如個別影片本身剪輯有輕微時間差，可即時微調（按作品自動記住）。")
+                            Button {
+                                engine.alignCurrentTrackSources(forceRecompute: true)
+                            } label: {
+                                Label("重新自動對齊所有音軌 (MP3 / FLAC / SEcut)", systemImage: "waveform.badge.magnifyingglass")
+                                    .font(.caption)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+
+                            Text("系統會自動用人聲波形將 MP3、FLAC、SEcut 全數對齊到字幕影片，切換音質時自動平滑淡入淡出無縫銜接。")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
