@@ -146,6 +146,7 @@ struct CircleDetailView: View {
                 .padding(.bottom, engine.currentWork != nil ? 110 : 28)
             }
         }
+        .background(InteractivePopGestureEnabler())
         .navigationTitle(circle.name)
         .navigationBarTitleDisplayMode(.large)
     }

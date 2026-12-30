@@ -1,9 +1,8 @@
 import SwiftUI
 
-/// Image 2-inspired floating Liquid-Glass capsule Mini-Player bar.
+/// Image 2-inspired floating Liquid-Glass capsule Mini-Player bar (Dark Mode, subtly cover-tinted).
 struct MiniPlayerBar: View {
     @EnvironmentObject private var engine: AudioVideoSyncEngine
-    @Environment(\.colorScheme) private var colorScheme
 
     let onTapExpand: () -> Void
 
@@ -21,12 +20,12 @@ struct MiniPlayerBar: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(track.title)
                         .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(.white)
                         .lineLimit(1)
 
                     Text(work.circleName)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(.white.opacity(0.72))
                         .lineLimit(1)
                 }
 
@@ -38,7 +37,7 @@ struct MiniPlayerBar: View {
                 } label: {
                     Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
                         .font(.title3)
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(.white)
                         .frame(width: 36, height: 36)
                         .contentShape(Rectangle())
                 }
@@ -50,7 +49,7 @@ struct MiniPlayerBar: View {
                 } label: {
                     Image(systemName: "forward.fill")
                         .font(.body)
-                        .foregroundStyle(.primary)
+                        .foregroundStyle(.white)
                         .frame(width: 34, height: 36)
                         .contentShape(Rectangle())
                 }
@@ -64,14 +63,18 @@ struct MiniPlayerBar: View {
                     .fill(.ultraThinMaterial)
                     .overlay(
                         Capsule()
-                            .fill(colorScheme == .dark ? Color.black.opacity(0.28) : Color.white.opacity(0.35))
+                            .fill(engine.ambientPalette.top.opacity(0.32))
+                    )
+                    .overlay(
+                        Capsule()
+                            .fill(Color.black.opacity(0.24))
                     )
                     .overlay(
                         Capsule()
                             .strokeBorder(
                                 LinearGradient(
                                     colors: [
-                                        Color.white.opacity(colorScheme == .dark ? 0.32 : 0.75),
+                                        Color.white.opacity(0.32),
                                         Color.white.opacity(0.08)
                                     ],
                                     startPoint: .top,
@@ -81,7 +84,7 @@ struct MiniPlayerBar: View {
                             )
                     )
             }
-            .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.16), radius: 16, x: 0, y: 8)
+            .shadow(color: .black.opacity(0.45), radius: 16, x: 0, y: 8)
             .contentShape(Capsule())
             .onTapGesture {
                 onTapExpand()

@@ -1,14 +1,26 @@
 import SwiftUI
 import UIKit
 
+struct ArtworkPalette: Equatable {
+    let top: Color
+    let middle: Color
+    let bottom: Color
+
+    static let fallback = ArtworkPalette(
+        top: Color(red: 0.22, green: 0.20, blue: 0.28),
+        middle: Color(red: 0.16, green: 0.15, blue: 0.22),
+        bottom: Color(red: 0.11, green: 0.10, blue: 0.16)
+    )
+}
+
 final class ArtworkColorCache {
     static let shared = ArtworkColorCache()
-    private var cache: [String: Color] = [:]
+    private var cache: [String: ArtworkPalette] = [:]
     private let lock = NSLock()
 
-    func dominantColor(for url: URL?) -> Color {
+    func palette(for url: URL?) -> ArtworkPalette {
         guard let url else {
-            return Color(red: 0.16, green: 0.15, blue: 0.22)
+            return .fallback
         }
         lock.lock()
         if let existing = cache[url.path] {
@@ -17,22 +29,27 @@ final class ArtworkColorCache {
         }
         lock.unlock()
 
-        let extracted = Self.extractColor(from: url) ?? Color(red: 0.16, green: 0.15, blue: 0.22)
+        let extracted = Self.extractPalette(from: url) ?? .fallback
         lock.lock()
         cache[url.path] = extracted
         lock.unlock()
         return extracted
     }
 
-    private static func extractColor(from url: URL) -> Color? {
+    func dominantColor(for url: URL?) -> Color {
+        palette(for: url).top
+    }
+
+    /// Extracts an Apple Music-style cohesive ambient color palette by bucketing hues
+    /// so colorful covers produce rich, true-to-cover backgrounds (never muddy gray).
+    private static func extractPalette(from url: URL) -> ArtworkPalette? {
         guard let image = UIImage(contentsOfFile: url.path),
               let cgImage = image.cgImage else {
             return nil
         }
 
-        // Downsample to 16x16 to compute a pleasant ambient average color quickly
-        let width = 16
-        let height = 16
+        let width = 32
+        let height = 24
         let bytesPerPixel = 4
         let bytesPerRow = bytesPerPixel * width
         var rawData = [UInt8](repeating: 0, count: width * height * bytesPerPixel)
@@ -50,46 +67,104 @@ final class ArtworkColorCache {
             return nil
         }
 
-        context.interpolationQuality = .low
+        context.interpolationQuality = .medium
         context.draw(cgImage, in: CGRect(x: 0, y: 0, width: width, height: height))
 
-        var rSum: Double = 0
-        var gSum: Double = 0
-        var bSum: Double = 0
-        var weightSum: Double = 0
+        // 12 hue buckets (30 degrees each) + 1 neutral bucket
+        struct Bucket {
+            var rSum: Double = 0
+            var gSum: Double = 0
+            var bSum: Double = 0
+            var weight: Double = 0
+        }
+
+        var buckets = [Bucket](repeating: Bucket(), count: 13)
+        var overallR: Double = 0
+        var overallG: Double = 0
+        var overallB: Double = 0
+        var overallW: Double = 0
 
         for i in stride(from: 0, to: rawData.count, by: 4) {
             let r = Double(rawData[i]) / 255.0
             let g = Double(rawData[i + 1]) / 255.0
             let b = Double(rawData[i + 2]) / 255.0
 
-            let maxC = max(r, max(g, b))
-            let minC = min(r, min(g, b))
-            let saturation = maxC > 0 ? (maxC - minC) / maxC : 0
-            // Weight more vibrant colors slightly higher for nicer Apple Music-like tinting
-            let weight = 0.4 + saturation * 1.4
+            var h: CGFloat = 0
+            var s: CGFloat = 0
+            var v: CGFloat = 0
+            var a: CGFloat = 1
+            UIColor(red: r, green: g, blue: b, alpha: 1.0)
+                .getHue(&h, saturation: &s, brightness: &v, alpha: &a)
 
-            rSum += r * weight
-            gSum += g * weight
-            bSum += b * weight
-            weightSum += weight
+            let sat = Double(s)
+            let val = Double(v)
+
+            // Skip near-pure white text backgrounds and pure black letterboxing
+            if (val > 0.94 && sat < 0.12) || val < 0.06 {
+                continue
+            }
+
+            // Favor mid-tone chromatic regions (like Apple Music album backdrop sampling)
+            let brightnessScore = 1.0 - abs(val - 0.55) * 0.7
+            let chromaScore = 0.25 + sat * 2.2
+            let w = max(0.05, brightnessScore * chromaScore)
+
+            let bucketIndex: Int
+            if sat < 0.14 {
+                bucketIndex = 12
+            } else {
+                bucketIndex = min(11, max(0, Int(Double(h) * 12.0)))
+            }
+
+            buckets[bucketIndex].rSum += r * w
+            buckets[bucketIndex].gSum += g * w
+            buckets[bucketIndex].bSum += b * w
+            buckets[bucketIndex].weight += w
+
+            overallR += r * w
+            overallG += g * w
+            overallB += b * w
+            overallW += w
         }
 
-        guard weightSum > 0 else { return nil }
-        let avgR = rSum / weightSum
-        let avgG = gSum / weightSum
-        let avgB = bSum / weightSum
+        // Pick strongest chromatic bucket if available, else overall average
+        let chromaticBuckets = buckets[0..<12]
+        let bestBucket: Bucket
+        if let strongest = chromaticBuckets.max(by: { $0.weight < $1.weight }), strongest.weight > 1.5 {
+            bestBucket = strongest
+        } else if overallW > 0 {
+            bestBucket = Bucket(rSum: overallR, gSum: overallG, bSum: overallB, weight: overallW)
+        } else {
+            return nil
+        }
 
-        // Tone down extreme brightness so white text stays crisp and sleep-friendly
+        let baseR = bestBucket.rSum / bestBucket.weight
+        let baseG = bestBucket.gSum / bestBucket.weight
+        let baseB = bestBucket.bSum / bestBucket.weight
+
         var h: CGFloat = 0
         var s: CGFloat = 0
         var v: CGFloat = 0
         var a: CGFloat = 1
-        UIColor(red: avgR, green: avgG, blue: avgB, alpha: 1.0)
+        UIColor(red: baseR, green: baseG, blue: baseB, alpha: 1.0)
             .getHue(&h, saturation: &s, brightness: &v, alpha: &a)
 
-        let tunedS = min(max(s * 0.85, 0.18), 0.65)
-        let tunedV = min(max(v * 0.52, 0.16), 0.42)
-        return Color(hue: Double(h), saturation: Double(tunedS), brightness: Double(tunedV))
+        // Apple Music-style rich dark backdrop tuning: vivid enough to clearly match the cover,
+        // yet comfortably dark so white typography and buttons pop crisply.
+        let hue = Double(h)
+        let satTop = min(max(Double(s) * 0.88, 0.22), 0.68)
+        let briTop = min(max(Double(v) * 0.62, 0.26), 0.44)
+
+        let satMid = min(max(satTop * 0.95, 0.20), 0.64)
+        let briMid = max(briTop * 0.78, 0.19)
+
+        let satBot = min(max(satTop * 0.90, 0.18), 0.58)
+        let briBot = max(briTop * 0.56, 0.13)
+
+        return ArtworkPalette(
+            top: Color(hue: hue, saturation: satTop, brightness: briTop),
+            middle: Color(hue: hue, saturation: satMid, brightness: briMid),
+            bottom: Color(hue: hue, saturation: satBot, brightness: briBot)
+        )
     }
 }

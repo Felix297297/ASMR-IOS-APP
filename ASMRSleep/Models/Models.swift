@@ -1,32 +1,6 @@
 import Foundation
 import SwiftUI
 
-enum AppThemeMode: String, CaseIterable, Codable {
-    case dark
-    case light
-
-    var colorScheme: ColorScheme {
-        switch self {
-        case .dark: return .dark
-        case .light: return .light
-        }
-    }
-
-    var iconName: String {
-        switch self {
-        case .dark: return "moon.fill"
-        case .light: return "sun.max.fill"
-        }
-    }
-
-    var label: String {
-        switch self {
-        case .dark: return "黑夜"
-        case .light: return "白天"
-        }
-    }
-}
-
 enum HomeTab: String, CaseIterable, Identifiable {
     case works = "作品"
     case circles = "社團"

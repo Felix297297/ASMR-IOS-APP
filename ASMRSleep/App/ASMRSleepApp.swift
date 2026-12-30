@@ -12,6 +12,7 @@ struct ASMRSleepApp: App {
             ContentView()
                 .environmentObject(libraryStore)
                 .environmentObject(syncEngine)
+                .preferredColorScheme(.dark)
         }
     }
 }

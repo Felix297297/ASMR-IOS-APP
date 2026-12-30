@@ -37,8 +37,9 @@ final class AudioVideoSyncEngine: ObservableObject {
     /// App lifecycle state used by VideoPlayerView to detach layer in background so audio never pauses
     @Published private(set) var isAppInBackground: Bool = false
 
-    /// Ambient tint color extracted from current work cover art
-    @Published private(set) var ambientColor: Color = Color(red: 0.16, green: 0.15, blue: 0.22)
+    /// Ambient tint color & Apple Music palette extracted from current work cover art
+    @Published private(set) var ambientColor: Color = ArtworkPalette.fallback.top
+    @Published private(set) var ambientPalette: ArtworkPalette = .fallback
 
     // MARK: - Players
     let player = AVPlayer()
@@ -77,6 +78,7 @@ final class AudioVideoSyncEngine: ObservableObject {
     private var sleepTimerCancellable: AnyCancellable?
     private var recentRandomWorkIDs: [String] = []
     private var loadGeneration: Int = 0
+    private var loadedVideoVariantID: String?
     private var cachedArtworkImage: UIImage?
     private var cachedArtworkPath: String?
 
@@ -113,7 +115,9 @@ final class AudioVideoSyncEngine: ObservableObject {
             tracks: work.tracks,
             allVideos: work.allVideos
         )
-        ambientColor = ArtworkColorCache.shared.dominantColor(for: coverURL)
+        let palette = ArtworkColorCache.shared.palette(for: coverURL)
+        ambientPalette = palette
+        ambientColor = palette.top
         cachedArtworkPath = nil
         cachedArtworkImage = nil
         updateNowPlayingMetadata()
@@ -132,7 +136,9 @@ final class AudioVideoSyncEngine: ObservableObject {
         currentTrackIndex = safeIndex
 
         if !isSameWork {
-            ambientColor = ArtworkColorCache.shared.dominantColor(for: work.coverImageURL)
+            let palette = ArtworkColorCache.shared.palette(for: work.coverImageURL)
+            ambientPalette = palette
+            ambientColor = palette.top
             if !recentRandomWorkIDs.contains(work.id) {
                 recentRandomWorkIDs.append(work.id)
             }
@@ -183,7 +189,7 @@ final class AudioVideoSyncEngine: ObservableObject {
         activateAudioSession()
         player.volume = 1.0
         player.play()
-        if isUsingFallbackDualSync, !isAppInBackground, let fb = fallbackVideoPlayer {
+        if isUsingFallbackDualSync, isVideoModeEnabled, !isAppInBackground, let fb = fallbackVideoPlayer {
             fb.seek(to: player.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero)
             fb.play()
         }
@@ -279,21 +285,42 @@ final class AudioVideoSyncEngine: ObservableObject {
         loadCurrentTrack(startTime: resumeTime, shouldPlay: wasPlaying)
     }
 
-    /// Toggles center artwork <-> muted subtitle video synchronized with current FLAC/MP3 audio
+    /// Toggles center artwork <-> muted subtitle video synchronized with current FLAC/MP3 audio.
+    /// Switching Video -> Cover (and back to the same video) is instantaneous (0ms) with zero audio interruption!
     func toggleVideoMode() {
         guard let track = currentTrack, let work = currentWork else { return }
 
         if isVideoModeEnabled {
-            let resumeTime = currentPlaybackSeconds()
-            let wasPlaying = isPlaying
+            // Instant switch back to Cover Art: keep audio playing uninterrupted, just disable video track!
             isVideoModeEnabled = false
-            loadCurrentTrack(startTime: resumeTime, shouldPlay: wasPlaying)
+            if let item = player.currentItem {
+                setVideoTracksEnabled(false, on: item)
+            }
+            fallbackVideoPlayer?.pause()
         } else {
             // Ensure we have a video variant selected (track's matched video, or first work video)
             if selectedVideoVariant == nil {
                 selectedVideoVariant = resolveDefaultVideoVariant(for: track) ?? work.allVideos.first
             }
-            guard selectedVideoVariant != nil else { return }
+            guard let targetVariant = selectedVideoVariant else { return }
+
+            // Fast path: if this exact video variant is ALREADY muxed/loaded in the current item,
+            // re-enable instantaneously with zero reload!
+            if loadedVideoVariantID == targetVariant.id, let item = player.currentItem {
+                isVideoModeEnabled = true
+                if !isAppInBackground {
+                    setVideoTracksEnabled(true, on: item)
+                    if isUsingFallbackDualSync, let fb = fallbackVideoPlayer {
+                        fb.seek(to: player.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero)
+                        if isPlaying {
+                            fb.play()
+                        }
+                    }
+                }
+                return
+            }
+
+            // First time enabling video for this track/variant: mux muted MP4 video + current audio
             let resumeTime = currentPlaybackSeconds()
             let wasPlaying = isPlaying
             isVideoModeEnabled = true
@@ -303,10 +330,26 @@ final class AudioVideoSyncEngine: ObservableObject {
 
     /// Selects a specific subtitle video variant (triggered via long-press on Video button)
     func selectVideoVariant(_ variant: VideoVariant) {
-        let resumeTime = currentPlaybackSeconds()
-        let wasPlaying = isPlaying
         selectedVideoVariant = variant
         preferredVideoVariantKey = variant.variantKey
+
+        // Fast path if already loaded in current item
+        if loadedVideoVariantID == variant.id, let item = player.currentItem {
+            isVideoModeEnabled = true
+            if !isAppInBackground {
+                setVideoTracksEnabled(true, on: item)
+                if isUsingFallbackDualSync, let fb = fallbackVideoPlayer {
+                    fb.seek(to: player.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero)
+                    if isPlaying {
+                        fb.play()
+                    }
+                }
+            }
+            return
+        }
+
+        let resumeTime = currentPlaybackSeconds()
+        let wasPlaying = isPlaying
         isVideoModeEnabled = true
         loadCurrentTrack(startTime: resumeTime, shouldPlay: wasPlaying)
     }
@@ -382,9 +425,11 @@ final class AudioVideoSyncEngine: ObservableObject {
         fallbackVideoPlayer?.pause()
         fallbackVideoPlayer = nil
         isUsingFallbackDualSync = false
+        loadedVideoVariantID = nil
 
         let audioURL = resolved.url
-        let videoURL = isVideoModeEnabled ? selectedVideoVariant?.url : nil
+        let activeVariant = isVideoModeEnabled ? selectedVideoVariant : nil
+        let videoURL = activeVariant?.url
 
         Task { [weak self] in
             guard let self else { return }
@@ -397,6 +442,7 @@ final class AudioVideoSyncEngine: ObservableObject {
             guard self.loadGeneration == generation else { return }
 
             self.isLoadingMedia = false
+            self.loadedVideoVariantID = activeVariant?.id
             self.activateAudioSession()
 
             switch builtResult {
@@ -437,7 +483,8 @@ final class AudioVideoSyncEngine: ObservableObject {
     /// into a single `AVMutableComposition` so both share the exact same hardware AVPlayer clock (0ms drift).
     /// Automatically falls back to muted dual-player sync if an unusual container rejects composition insertion.
     private static func prepareSyncedPlayerItem(audioURL: URL, videoURL: URL?) async -> PreparedPlayback {
-        let audioAsset = AVURLAsset(url: audioURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        // Using PreferPreciseDurationAndTimingKey: false avoids scanning entire huge FLAC files on load
+        let audioAsset = AVURLAsset(url: audioURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
         let audioDurationCM = (try? await audioAsset.load(.duration)) ?? .zero
         let audioDurationSecs = CMTimeGetSeconds(audioDurationCM).isFinite ? CMTimeGetSeconds(audioDurationCM) : 0
 
@@ -447,7 +494,7 @@ final class AudioVideoSyncEngine: ObservableObject {
         }
 
         // Video + High-Res Audio Muxing Mode (omits MP4's low-quality audio track!)
-        let videoAsset = AVURLAsset(url: videoURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+        let videoAsset = AVURLAsset(url: videoURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
 
         do {
             let composition = AVMutableComposition()
@@ -499,9 +546,8 @@ final class AudioVideoSyncEngine: ObservableObject {
         player.replaceCurrentItem(with: item)
         player.volume = 1.0
 
-        // If app is currently in background (e.g. auto-advanced to next track while screen locked),
-        // disable video tracks so iOS never pauses background audio!
-        if isAppInBackground {
+        // If app is in background or video mode was switched off while loading, keep video tracks disabled!
+        if isAppInBackground || !isVideoModeEnabled {
             setVideoTracksEnabled(false, on: item)
         }
 
@@ -534,7 +580,7 @@ final class AudioVideoSyncEngine: ObservableObject {
 
         if shouldPlay {
             player.play()
-            if isUsingFallbackDualSync, !isAppInBackground {
+            if isUsingFallbackDualSync, isVideoModeEnabled, !isAppInBackground {
                 fallbackVideoPlayer?.play()
             }
             isPlaying = true
@@ -595,6 +641,7 @@ final class AudioVideoSyncEngine: ObservableObject {
                 // Fallback dual-player drift guard (only used if AVMutableComposition failed)
                 if self.isUsingFallbackDualSync,
                    self.isPlaying,
+                   self.isVideoModeEnabled,
                    !self.isAppInBackground,
                    let fb = self.fallbackVideoPlayer {
                     let vSecs = CMTimeGetSeconds(fb.currentTime())
@@ -654,13 +701,15 @@ final class AudioVideoSyncEngine: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.isAppInBackground = false
-                if let item = self.player.currentItem {
-                    self.setVideoTracksEnabled(true, on: item)
-                }
-                if self.isUsingFallbackDualSync, let fb = self.fallbackVideoPlayer {
-                    fb.seek(to: self.player.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero)
-                    if self.isPlaying {
-                        fb.play()
+                if self.isVideoModeEnabled {
+                    if let item = self.player.currentItem {
+                        self.setVideoTracksEnabled(true, on: item)
+                    }
+                    if self.isUsingFallbackDualSync, let fb = self.fallbackVideoPlayer {
+                        fb.seek(to: self.player.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero)
+                        if self.isPlaying {
+                            fb.play()
+                        }
                     }
                 }
             }

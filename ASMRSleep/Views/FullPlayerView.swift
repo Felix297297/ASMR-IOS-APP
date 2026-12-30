@@ -26,15 +26,37 @@ struct FullPlayerView: View {
     var body: some View {
         ZStack {
             // Dynamic ambient cover-tinted background (Image 3 style)
-            LinearGradient(
-                colors: [
-                    engine.ambientColor.opacity(0.95),
-                    engine.ambientColor.opacity(0.65),
-                    Color(red: 0.08, green: 0.08, blue: 0.11)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
+            GeometryReader { geo in
+                ZStack {
+                    LinearGradient(
+                        stops: [
+                            .init(color: engine.ambientPalette.top, location: 0.0),
+                            .init(color: engine.ambientPalette.middle, location: 0.55),
+                            .init(color: engine.ambientPalette.bottom, location: 1.0)
+                        ],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+
+                    if let coverURL = engine.currentWork?.coverImageURL {
+                        CoverImageView(
+                            url: coverURL,
+                            cornerRadius: 0,
+                            aspectRatio: 4.0 / 3.0,
+                            maxPixelSize: 160
+                        )
+                        .scaledToFill()
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .blur(radius: 76)
+                        .opacity(0.24)
+                        .clipped()
+                    }
+
+                    Color.black.opacity(0.20)
+                }
+                .frame(width: geo.size.width, height: geo.size.height)
+                .clipped()
+            }
             .ignoresSafeArea()
 
             VStack(spacing: 0) {
@@ -119,7 +141,7 @@ struct FullPlayerView: View {
                 ZStack(alignment: .bottomTrailing) {
                     SyncedVideoLayerView(
                         player: engine.activeVideoPlayer,
-                        isDetached: engine.isAppInBackground || isFullscreenVideoPresented,
+                        isDetached: engine.isAppInBackground || isFullscreenVideoPresented || !engine.isVideoModeEnabled,
                         videoGravity: .resizeAspect
                     )
                     .aspectRatio(16.0 / 9.0, contentMode: .fit)

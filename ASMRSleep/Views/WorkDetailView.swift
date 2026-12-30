@@ -1,18 +1,19 @@
 import SwiftUI
 import UIKit
 
-/// Image 5-inspired Work Detail page with dynamic cover-tinted ambient background,
-/// centered 4:3 (560x420) cover art (tappable to add/change custom cover),
-/// strict sequential Play button (no in-work shuffle), and auto-extracted clean track titles (Image 6).
+/// Image 5-inspired Work Detail page:
+/// - Full edge-to-edge Apple Music cover-colored ambient backdrop (top to bottom)
+/// - Native left-edge swipe-to-go-back gesture enabled
+/// - Centered 4:3 (560x420) cover art (tappable to add/change custom cover)
+/// - Strict sequential Play button (1 -> 2 -> 3, no in-work shuffle)
 struct WorkDetailView: View {
     let work: WorkItem
 
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var engine: AudioVideoSyncEngine
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
 
-    @State private var ambientColor: Color = Color(red: 0.16, green: 0.15, blue: 0.22)
+    @State private var palette: ArtworkPalette = .fallback
     @State private var showCoverSourceDialog: Bool = false
     @State private var showPhotoLibraryPicker: Bool = false
     @State private var showDocumentImagePicker: Bool = false
@@ -23,7 +24,8 @@ struct WorkDetailView: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            backgroundGradient
+            // Full-screen Apple Music style cover-colored backdrop (fills entire outer area top to bottom!)
+            appleMusicBackdrop
                 .ignoresSafeArea()
 
             ScrollView {
@@ -42,20 +44,18 @@ struct WorkDetailView: View {
                                 aspectRatio: 4.0 / 3.0,
                                 maxPixelSize: 960
                             )
-                            .shadow(color: .black.opacity(0.35), radius: 22, x: 0, y: 12)
+                            .shadow(color: .black.opacity(0.38), radius: 24, x: 0, y: 14)
 
                             if effectiveCoverURL == nil {
-                                // Clear prompt when work has no cover yet
                                 VStack(spacing: 8) {
                                     Image(systemName: "photo.badge.plus")
                                         .font(.system(size: 30, weight: .medium))
                                     Text("新增封面")
                                         .font(.subheadline.weight(.semibold))
                                 }
-                                .foregroundStyle(.white.opacity(0.9))
+                                .foregroundStyle(.white.opacity(0.92))
                                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                             } else {
-                                // Subtle translucent badge on bottom-right to replace/add cover anytime
                                 HStack(spacing: 4) {
                                     Image(systemName: "photo.badge.plus")
                                         .font(.caption.weight(.semibold))
@@ -65,7 +65,7 @@ struct WorkDetailView: View {
                                 .foregroundStyle(.white)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 6)
-                                .background(.black.opacity(0.55), in: Capsule())
+                                .background(.black.opacity(0.52), in: Capsule())
                                 .overlay(
                                     Capsule().strokeBorder(.white.opacity(0.25), lineWidth: 0.6)
                                 )
@@ -81,18 +81,18 @@ struct WorkDetailView: View {
                     VStack(spacing: 6) {
                         Text(work.title)
                             .font(.title3.weight(.bold))
-                            .foregroundStyle(primaryTextColor)
+                            .foregroundStyle(.white)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 24)
 
                         Text(work.circleName)
                             .font(.subheadline.weight(.medium))
-                            .foregroundStyle(secondaryTextColor)
+                            .foregroundStyle(.white.opacity(0.84))
                             .lineLimit(1)
 
                         Text(metadataLine)
                             .font(.caption)
-                            .foregroundStyle(tertiaryTextColor)
+                            .foregroundStyle(.white.opacity(0.62))
                             .padding(.top, 2)
                     }
 
@@ -111,11 +111,8 @@ struct WorkDetailView: View {
                             .frame(minWidth: 168)
                             .padding(.vertical, 13)
                             .padding(.horizontal, 24)
-                            .background(
-                                Capsule()
-                                    .fill(colorScheme == .dark ? Color.white : Color.primary)
-                            )
-                            .foregroundStyle(colorScheme == .dark ? Color.black : Color(uiColor: .systemBackground))
+                            .background(Capsule().fill(Color.white))
+                            .foregroundStyle(Color.black)
                         }
                         .buttonStyle(.plain)
                     }
@@ -124,7 +121,7 @@ struct WorkDetailView: View {
                     // Track List (strict 1, 2, 3... order with auto-extracted titles)
                     LazyVStack(spacing: 0) {
                         Divider()
-                            .overlay(dividerColor)
+                            .overlay(Color.white.opacity(0.14))
 
                         ForEach(Array(work.tracks.enumerated()), id: \.element.id) { index, track in
                             let isThisTrackPlaying = (engine.currentWork?.id == work.id && engine.currentTrackIndex == index)
@@ -134,16 +131,15 @@ struct WorkDetailView: View {
                                 engine.play(work: latestWork, startingAt: index)
                             } label: {
                                 HStack(spacing: 14) {
-                                    // Track number or active waveform
                                     Group {
                                         if isThisTrackPlaying {
                                             Image(systemName: engine.isPlaying ? "waveform" : "pause.fill")
                                                 .font(.caption.weight(.bold))
-                                                .foregroundStyle(Color.accentColor)
+                                                .foregroundStyle(.white)
                                         } else {
                                             Text("\(track.orderIndex)")
                                                 .font(.subheadline.monospacedDigit())
-                                                .foregroundStyle(tertiaryTextColor)
+                                                .foregroundStyle(.white.opacity(0.58))
                                         }
                                     }
                                     .frame(width: 26, alignment: .center)
@@ -151,7 +147,7 @@ struct WorkDetailView: View {
                                     VStack(alignment: .leading, spacing: 3) {
                                         Text(track.title)
                                             .font(.body.weight(isThisTrackPlaying ? .semibold : .regular))
-                                            .foregroundStyle(isThisTrackPlaying ? Color.accentColor : primaryTextColor)
+                                            .foregroundStyle(.white)
                                             .lineLimit(2)
                                             .multilineTextAlignment(.leading)
 
@@ -162,7 +158,7 @@ struct WorkDetailView: View {
                                                 Text(track.videoVariants.count > 1 ? "字幕視頻 (\(track.videoVariants.count) 種)" : "字幕視頻")
                                                     .font(.caption2)
                                             }
-                                            .foregroundStyle(tertiaryTextColor)
+                                            .foregroundStyle(.white.opacity(0.60))
                                         }
                                     }
 
@@ -171,7 +167,7 @@ struct WorkDetailView: View {
                                     if track.duration > 0 {
                                         Text(TimeFormatterHelper.format(track.duration))
                                             .font(.caption.monospacedDigit())
-                                            .foregroundStyle(tertiaryTextColor)
+                                            .foregroundStyle(.white.opacity(0.60))
                                     }
                                 }
                                 .padding(.horizontal, 18)
@@ -181,7 +177,7 @@ struct WorkDetailView: View {
                             .buttonStyle(.plain)
 
                             Divider()
-                                .overlay(dividerColor)
+                                .overlay(Color.white.opacity(0.14))
                                 .padding(.leading, 56)
                         }
                     }
@@ -190,7 +186,7 @@ struct WorkDetailView: View {
                     // Footer summary (matching Image 5 bottom)
                     Text("\(work.tracks.count) 個音軌，\(TimeFormatterHelper.formatDurationSummary(work.totalDuration))")
                         .font(.footnote)
-                        .foregroundStyle(tertiaryTextColor)
+                        .foregroundStyle(.white.opacity(0.60))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 18)
                         .padding(.top, 4)
@@ -205,9 +201,10 @@ struct WorkDetailView: View {
                 } label: {
                     Image(systemName: "chevron.left")
                         .font(.body.weight(.semibold))
-                        .foregroundStyle(primaryTextColor)
+                        .foregroundStyle(.white)
                         .frame(width: 40, height: 40)
-                        .background(.ultraThinMaterial, in: Circle())
+                        .background(.white.opacity(0.14), in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.6))
                 }
 
                 Spacer()
@@ -230,7 +227,7 @@ struct WorkDetailView: View {
                             Button(role: .destructive) {
                                 let restored = library.removeCustomCover(for: work)
                                 engine.updateCover(forWorkID: work.id, coverURL: restored)
-                                refreshAmbientColor()
+                                refreshAmbientPalette()
                             } label: {
                                 Label("恢復預設封面", systemImage: "arrow.uturn.backward")
                             }
@@ -256,14 +253,16 @@ struct WorkDetailView: View {
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.body.weight(.semibold))
-                        .foregroundStyle(primaryTextColor)
+                        .foregroundStyle(.white)
                         .frame(width: 40, height: 40)
-                        .background(.ultraThinMaterial, in: Circle())
+                        .background(.white.opacity(0.14), in: Circle())
+                        .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.6))
                 }
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
         }
+        .background(InteractivePopGestureEnabler())
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
         .confirmationDialog("設定作品封面", isPresented: $showCoverSourceDialog, titleVisibility: .visible) {
@@ -277,7 +276,7 @@ struct WorkDetailView: View {
                 Button("恢復預設封面", role: .destructive) {
                     let restored = library.removeCustomCover(for: work)
                     engine.updateCover(forWorkID: work.id, coverURL: restored)
-                    refreshAmbientColor()
+                    refreshAmbientPalette()
                 }
             }
             Button("取消", role: .cancel) {}
@@ -295,24 +294,69 @@ struct WorkDetailView: View {
             .ignoresSafeArea()
         }
         .onAppear {
-            refreshAmbientColor()
+            refreshAmbientPalette()
         }
         .onChange(of: effectiveCoverURL?.path) { _ in
-            refreshAmbientColor()
+            refreshAmbientPalette()
+        }
+    }
+
+    private var appleMusicBackdrop: some View {
+        GeometryReader { geo in
+            ZStack {
+                // Base rich cover-derived gradient spanning the ENTIRE screen (top -> middle -> bottom)
+                LinearGradient(
+                    stops: [
+                        .init(color: palette.top, location: 0.0),
+                        .init(color: palette.middle, location: 0.52),
+                        .init(color: palette.bottom, location: 1.0)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+
+                // Soft Apple Music blurred artwork aura constrained strictly to viewport bounds
+                if let coverURL = effectiveCoverURL {
+                    CoverImageView(
+                        url: coverURL,
+                        cornerRadius: 0,
+                        aspectRatio: 4.0 / 3.0,
+                        maxPixelSize: 160
+                    )
+                    .scaledToFill()
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .blur(radius: 72)
+                    .opacity(0.28)
+                    .clipped()
+                }
+
+                // Gentle readability veil so white text stays crisp regardless of cover brightness
+                LinearGradient(
+                    colors: [
+                        Color.black.opacity(0.10),
+                        Color.black.opacity(0.22),
+                        Color.black.opacity(0.34)
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
         }
     }
 
     private func applySelectedCoverImage(_ image: UIImage) {
         if let savedURL = library.setCustomCover(image: image, for: work) {
             engine.updateCover(forWorkID: work.id, coverURL: savedURL)
-            refreshAmbientColor()
+            refreshAmbientPalette()
         }
     }
 
-    private func refreshAmbientColor() {
-        let color = ArtworkColorCache.shared.dominantColor(for: effectiveCoverURL)
-        withAnimation(.easeInOut(duration: 0.3)) {
-            ambientColor = color
+    private func refreshAmbientPalette() {
+        let extracted = ArtworkColorCache.shared.palette(for: effectiveCoverURL)
+        withAnimation(.easeInOut(duration: 0.35)) {
+            palette = extracted
         }
     }
 
@@ -326,46 +370,5 @@ struct WorkDetailView: View {
             parts.append("字幕視頻")
         }
         return parts.joined(separator: " · ")
-    }
-
-    private var backgroundGradient: some View {
-        Group {
-            if colorScheme == .dark {
-                LinearGradient(
-                    colors: [
-                        ambientColor.opacity(0.95),
-                        ambientColor.opacity(0.55),
-                        Color(red: 0.06, green: 0.06, blue: 0.08)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            } else {
-                LinearGradient(
-                    colors: [
-                        ambientColor.opacity(0.28),
-                        Color(uiColor: .systemBackground)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            }
-        }
-    }
-
-    private var primaryTextColor: Color {
-        colorScheme == .dark ? .white : .primary
-    }
-
-    private var secondaryTextColor: Color {
-        colorScheme == .dark ? .white.opacity(0.8) : .secondary
-    }
-
-    private var tertiaryTextColor: Color {
-        colorScheme == .dark ? .white.opacity(0.55) : .secondary.opacity(0.8)
-    }
-
-    private var dividerColor: Color {
-        colorScheme == .dark ? .white.opacity(0.12) : .primary.opacity(0.08)
     }
 }

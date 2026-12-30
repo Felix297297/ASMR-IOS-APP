@@ -9,17 +9,11 @@ struct ContentView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var engine: AudioVideoSyncEngine
 
-    @AppStorage("asmrsleep.themeMode") private var themeModeRaw: String = AppThemeMode.dark.rawValue
-
     @State private var selectedTab: HomeTab = .works
     @State private var navigationPath: [AppRoute] = []
     @State private var showFolderPicker: Bool = false
     @State private var showFolderManager: Bool = false
     @State private var showFullPlayer: Bool = false
-
-    private var themeMode: AppThemeMode {
-        AppThemeMode(rawValue: themeModeRaw) ?? .dark
-    }
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -81,7 +75,7 @@ struct ContentView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
-        .preferredColorScheme(themeMode.colorScheme)
+        .preferredColorScheme(.dark)
         .sheet(isPresented: $showFolderPicker) {
             DocumentFolderPicker { url in
                 library.importFolder(url: url)
@@ -155,24 +149,6 @@ struct ContentView: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Color(uiColor: .secondarySystemBackground))
             )
-
-            // Day / Night Mode Toggle ("有白天同黑夜mod")
-            Button {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    themeModeRaw = (themeMode == .dark ? AppThemeMode.light : AppThemeMode.dark).rawValue
-                }
-            } label: {
-                Image(systemName: themeMode.iconName)
-                    .font(.body.weight(.medium))
-                    .foregroundStyle(themeMode == .dark ? Color.yellow : Color.orange)
-                    .frame(width: 38, height: 38)
-                    .background(
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(Color(uiColor: .secondarySystemBackground))
-                    )
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("切換白天/黑夜模式")
 
             // Add Folder Button ("新增資料夾嘅掣") with menu for managing folders & rescanning
             Menu {
