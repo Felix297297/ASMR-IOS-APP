@@ -198,7 +198,7 @@ struct FullPlayerView: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.9)))
                     }
 
-                    if engine.isLoadingMedia {
+                    if engine.isLoadingMedia || engine.isLoadingVideo {
                         ProgressView()
                             .tint(.white)
                             .padding(12)
@@ -567,6 +567,35 @@ struct FullPlayerView: View {
                 }
 
                 if engine.isVideoModeEnabled {
+                    Section {
+                        VStack(alignment: .leading, spacing: 10) {
+                            HStack {
+                                Text("音畫同步微調")
+                                    .font(.subheadline.weight(.medium))
+                                Spacer()
+                                Text(String(format: "%+.2f 秒", engine.videoSyncOffset))
+                                    .font(.subheadline.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+
+                            HStack(spacing: 6) {
+                                Button("-0.1s") { engine.adjustVideoSyncOffset(by: -0.10) }
+                                Button("-0.05s") { engine.adjustVideoSyncOffset(by: -0.05) }
+                                Button("歸零") { engine.setVideoSyncOffset(0) }
+                                Button("+0.05s") { engine.adjustVideoSyncOffset(by: 0.05) }
+                                Button("+0.1s") { engine.adjustVideoSyncOffset(by: 0.10) }
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .font(.caption2.monospacedDigit())
+
+                            Text("系統已自動補償藍牙耳機延遲。如個別影片本身剪輯有輕微時間差，可即時微調（按作品自動記住）。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 4)
+                    }
+
                     Section {
                         Button(role: .destructive) {
                             engine.toggleVideoMode()

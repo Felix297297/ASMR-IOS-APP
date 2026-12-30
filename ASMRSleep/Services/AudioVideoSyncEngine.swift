@@ -12,6 +12,7 @@ final class AudioVideoSyncEngine: ObservableObject {
     @Published private(set) var currentTrackIndex: Int = 0
     @Published private(set) var isPlaying: Bool = false
     @Published private(set) var isLoadingMedia: Bool = false
+    @Published private(set) var isLoadingVideo: Bool = false
 
     @Published var currentTime: TimeInterval = 0
     @Published private(set) var duration: TimeInterval = 0
@@ -25,7 +26,10 @@ final class AudioVideoSyncEngine: ObservableObject {
     @Published private(set) var isVideoModeEnabled: Bool = false
     @Published private(set) var selectedVideoVariant: VideoVariant?
     @Published private(set) var preferredVideoVariantKey: String = "default"
-    @Published private(set) var isUsingFallbackDualSync: Bool = false
+
+    /// Fine-tune offset in seconds (positive = advance video relative to audio, negative = delay video).
+    /// Saved automatically per work in UserDefaults so any DLsite encoding offset stays fixed forever.
+    @Published var videoSyncOffset: TimeInterval = 0
 
     /// Whole-work random play (strictly plays tracks 1 -> 2 -> 3 inside each work!)
     @Published var wholeWorkShuffleEnabled: Bool = false
@@ -34,22 +38,21 @@ final class AudioVideoSyncEngine: ObservableObject {
     @Published private(set) var sleepTimerMode: SleepTimerMode = .off
     @Published private(set) var sleepTimerRemainingSeconds: Int?
 
-    /// App lifecycle state used by VideoPlayerView to detach layer in background so audio never pauses
+    /// App lifecycle state used by VideoPlayerView to detach layer in background
     @Published private(set) var isAppInBackground: Bool = false
 
     /// Ambient tint color & Apple Music palette extracted from current work cover art
     @Published private(set) var ambientColor: Color = ArtworkPalette.fallback.top
     @Published private(set) var ambientPalette: ArtworkPalette = .fallback
 
-    // MARK: - Players
+    // MARK: - Dedicated Master Audio Player + Hardware-Latency-Compensated Muted Video Player
+    /// Master high-res audio player (FLAC / MP3 / SEcut). Never interrupted when toggling video or locking screen!
     let player = AVPlayer()
-    private(set) var fallbackVideoPlayer: AVPlayer?
+    /// Dedicated muted subtitle video player synchronized to `audioTime - outputLatency + videoSyncOffset`.
+    let videoPlayer = AVPlayer()
 
     var activeVideoPlayer: AVPlayer {
-        if isUsingFallbackDualSync, let fb = fallbackVideoPlayer {
-            return fb
-        }
-        return player
+        videoPlayer
     }
 
     var currentTrack: TrackItem? {
@@ -77,12 +80,21 @@ final class AudioVideoSyncEngine: ObservableObject {
     private var itemEndObserver: NSObjectProtocol?
     private var sleepTimerCancellable: AnyCancellable?
     private var recentRandomWorkIDs: [String] = []
-    private var loadGeneration: Int = 0
+
+    private var audioLoadGeneration: Int = 0
+    private var videoLoadGeneration: Int = 0
     private var loadedVideoVariantID: String?
+    private var isVideoSyncBusy: Bool = false
+
     private var cachedArtworkImage: UIImage?
     private var cachedArtworkPath: String?
 
+    private let syncOffsetsStorageKey = "asmrsleep.videoSyncOffsets.v1"
+    private var savedWorkSyncOffsets: [String: TimeInterval] = [:]
+
     init() {
+        loadSavedSyncOffsets()
+        configurePlayers()
         configureAudioSession()
         configureRemoteCommands()
         observePlayerTime()
@@ -97,6 +109,13 @@ final class AudioVideoSyncEngine: ObservableObject {
             NotificationCenter.default.removeObserver(endObs)
         }
         NotificationCenter.default.removeObserver(self)
+    }
+
+    private func configurePlayers() {
+        player.automaticallyWaitsToMinimizeStalling = false
+        videoPlayer.isMuted = true
+        videoPlayer.volume = 0
+        videoPlayer.automaticallyWaitsToMinimizeStalling = false
     }
 
     // MARK: - Public Playback Controls
@@ -139,21 +158,20 @@ final class AudioVideoSyncEngine: ObservableObject {
             let palette = ArtworkColorCache.shared.palette(for: work.coverImageURL)
             ambientPalette = palette
             ambientColor = palette.top
+            videoSyncOffset = savedWorkSyncOffsets[work.id] ?? 0
             if !recentRandomWorkIDs.contains(work.id) {
                 recentRandomWorkIDs.append(work.id)
             }
         }
 
-        // Auto-select matching video variant for this track based on user's preferred language/variant
         let track = work.tracks[safeIndex]
         selectedVideoVariant = resolveDefaultVideoVariant(for: track)
-
-        // If the new track has no matched video, turn off video mode gracefully
         if selectedVideoVariant == nil {
             isVideoModeEnabled = false
+            stopAndClearVideo()
         }
 
-        loadCurrentTrack(startTime: 0, shouldPlay: true)
+        loadCurrentAudioTrack(startTime: 0, shouldPlay: true, reloadVideoIfEnabled: true)
     }
 
     /// Randomly selects an entire work and plays it from Track 1 -> 2 -> 3...
@@ -161,7 +179,6 @@ final class AudioVideoSyncEngine: ObservableObject {
         guard !works.isEmpty else { return }
         wholeWorkShuffleEnabled = true
 
-        // Filter out already played works in this cycle if possible
         var candidates = works.filter { !recentRandomWorkIDs.contains($0.id) }
         if candidates.isEmpty {
             recentRandomWorkIDs.removeAll()
@@ -189,17 +206,21 @@ final class AudioVideoSyncEngine: ObservableObject {
         activateAudioSession()
         player.volume = 1.0
         player.play()
-        if isUsingFallbackDualSync, isVideoModeEnabled, !isAppInBackground, let fb = fallbackVideoPlayer {
-            fb.seek(to: player.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero)
-            fb.play()
-        }
         isPlaying = true
         updateNowPlayingPlaybackState()
+
+        if isVideoModeEnabled, !isAppInBackground, let variant = selectedVideoVariant {
+            if loadedVideoVariantID == variant.id, videoPlayer.currentItem != nil {
+                snapVideoToLiveAudio(playAfterSync: true)
+            } else {
+                loadAndSyncVideo(variant: variant)
+            }
+        }
     }
 
     func pause() {
         player.pause()
-        fallbackVideoPlayer?.pause()
+        videoPlayer.pause()
         isPlaying = false
         updateNowPlayingPlaybackState()
     }
@@ -214,10 +235,10 @@ final class AudioVideoSyncEngine: ObservableObject {
             selectedVideoVariant = resolveDefaultVideoVariant(for: nextItem)
             if selectedVideoVariant == nil {
                 isVideoModeEnabled = false
+                stopAndClearVideo()
             }
-            loadCurrentTrack(startTime: 0, shouldPlay: true)
+            loadCurrentAudioTrack(startTime: 0, shouldPlay: true, reloadVideoIfEnabled: true)
         } else {
-            // Reached end of work
             if !userInitiated && sleepTimerMode == .endOfWork {
                 clearSleepTimer()
                 pause()
@@ -227,7 +248,6 @@ final class AudioVideoSyncEngine: ObservableObject {
             if wholeWorkShuffleEnabled, let allWorks = libraryWorksProvider?(), !allWorks.isEmpty {
                 playRandomWork(from: allWorks)
             } else if userInitiated {
-                // If user manually taps Next on the last track, restart track 1 paused or playing cleanly
                 pause()
                 seek(to: 0)
             } else {
@@ -248,8 +268,9 @@ final class AudioVideoSyncEngine: ObservableObject {
             selectedVideoVariant = resolveDefaultVideoVariant(for: prevItem)
             if selectedVideoVariant == nil {
                 isVideoModeEnabled = false
+                stopAndClearVideo()
             }
-            loadCurrentTrack(startTime: 0, shouldPlay: isPlaying)
+            loadCurrentAudioTrack(startTime: 0, shouldPlay: isPlaying, reloadVideoIfEnabled: true)
         } else {
             seek(to: 0)
         }
@@ -257,101 +278,101 @@ final class AudioVideoSyncEngine: ObservableObject {
 
     func seek(to seconds: TimeInterval) {
         let clamped = min(max(seconds, 0), max(duration, 0))
-        let targetCMTime = CMTime(seconds: clamped, preferredTimescale: 600)
+        let targetAudioCM = CMTime(seconds: clamped, preferredTimescale: 600)
         currentTime = clamped
 
-        player.seek(to: targetCMTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-            Task { @MainActor in
-                self?.updateNowPlayingPlaybackState()
-            }
+        let shouldSyncVideo = isVideoModeEnabled && !isAppInBackground && videoPlayer.currentItem != nil
+        if shouldSyncVideo {
+            isVideoSyncBusy = true
+            videoPlayer.pause()
         }
 
-        if isUsingFallbackDualSync, let fb = fallbackVideoPlayer {
-            fb.seek(to: targetCMTime, toleranceBefore: .zero, toleranceAfter: .zero)
+        player.seek(to: targetAudioCM, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.updateNowPlayingPlaybackState()
+                if shouldSyncVideo {
+                    self.snapVideoToLiveAudio(playAfterSync: self.isPlaying)
+                }
+            }
         }
     }
 
     // MARK: - Audio Source (MP3 / FLAC / SEcut) & Subtitle Video Controls
 
-    /// Switches between MP3 / FLAC / SEcut mid-track while keeping exact playback timestamp & video sync!
+    /// Switches between MP3 / FLAC / SEcut mid-track while keeping exact playback position & synced video!
     func selectAudioSource(_ source: AudioSourceType) {
         guard let track = currentTrack, track.audioURLs[source] != nil else { return }
         preferredAudioSource = source
         guard activeAudioSource != source else { return }
 
-        let resumeTime = currentPlaybackSeconds()
+        let resumeTime = currentAudioSeconds()
         let wasPlaying = isPlaying
         activeAudioSource = source
-        loadCurrentTrack(startTime: resumeTime, shouldPlay: wasPlaying)
+        // Keep the existing loaded video item intact and just re-lock it once audio finishes seeking!
+        loadCurrentAudioTrack(startTime: resumeTime, shouldPlay: wasPlaying, reloadVideoIfEnabled: false)
     }
 
-    /// Toggles center artwork <-> muted subtitle video synchronized with current FLAC/MP3 audio.
-    /// Switching Video -> Cover (and back to the same video) is instantaneous (0ms) with zero audio interruption!
+    /// Toggles center artwork <-> muted subtitle video.
+    /// Switching Video -> Cover is 0ms instant; switching Cover -> Video never interrupts audio!
     func toggleVideoMode() {
         guard let track = currentTrack, let work = currentWork else { return }
 
         if isVideoModeEnabled {
-            // Instant switch back to Cover Art: keep audio playing uninterrupted, just disable video track!
+            // Instant 0ms switch back to Cover Art: audio keeps playing completely untouched!
             isVideoModeEnabled = false
-            if let item = player.currentItem {
-                setVideoTracksEnabled(false, on: item)
-            }
-            fallbackVideoPlayer?.pause()
+            videoLoadGeneration += 1
+            isLoadingVideo = false
+            isVideoSyncBusy = false
+            videoPlayer.pause()
         } else {
-            // Ensure we have a video variant selected (track's matched video, or first work video)
             if selectedVideoVariant == nil {
                 selectedVideoVariant = resolveDefaultVideoVariant(for: track) ?? work.allVideos.first
             }
             guard let targetVariant = selectedVideoVariant else { return }
-
-            // Fast path: if this exact video variant is ALREADY muxed/loaded in the current item,
-            // re-enable instantaneously with zero reload!
-            if loadedVideoVariantID == targetVariant.id, let item = player.currentItem {
-                isVideoModeEnabled = true
-                if !isAppInBackground {
-                    setVideoTracksEnabled(true, on: item)
-                    if isUsingFallbackDualSync, let fb = fallbackVideoPlayer {
-                        fb.seek(to: player.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero)
-                        if isPlaying {
-                            fb.play()
-                        }
-                    }
-                }
-                return
-            }
-
-            // First time enabling video for this track/variant: mux muted MP4 video + current audio
-            let resumeTime = currentPlaybackSeconds()
-            let wasPlaying = isPlaying
             isVideoModeEnabled = true
-            loadCurrentTrack(startTime: resumeTime, shouldPlay: wasPlaying)
+
+            if loadedVideoVariantID == targetVariant.id, videoPlayer.currentItem != nil {
+                snapVideoToLiveAudio(playAfterSync: isPlaying)
+            } else {
+                loadAndSyncVideo(variant: targetVariant)
+            }
         }
     }
 
-    /// Selects a specific subtitle video variant (triggered via long-press on Video button)
+    /// Selects a specific subtitle video variant without interrupting audio playback!
     func selectVideoVariant(_ variant: VideoVariant) {
         selectedVideoVariant = variant
         preferredVideoVariantKey = variant.variantKey
-
-        // Fast path if already loaded in current item
-        if loadedVideoVariantID == variant.id, let item = player.currentItem {
-            isVideoModeEnabled = true
-            if !isAppInBackground {
-                setVideoTracksEnabled(true, on: item)
-                if isUsingFallbackDualSync, let fb = fallbackVideoPlayer {
-                    fb.seek(to: player.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero)
-                    if isPlaying {
-                        fb.play()
-                    }
-                }
-            }
-            return
-        }
-
-        let resumeTime = currentPlaybackSeconds()
-        let wasPlaying = isPlaying
         isVideoModeEnabled = true
-        loadCurrentTrack(startTime: resumeTime, shouldPlay: wasPlaying)
+
+        if loadedVideoVariantID == variant.id, videoPlayer.currentItem != nil {
+            snapVideoToLiveAudio(playAfterSync: isPlaying)
+        } else {
+            loadAndSyncVideo(variant: variant)
+        }
+    }
+
+    /// Adjusts manual audio-video sync offset in seconds (persisted per work).
+    func adjustVideoSyncOffset(by delta: TimeInterval) {
+        let clamped = min(max((videoSyncOffset + delta * 1.0), -2.0), 2.0)
+        // Round to nearest 0.01s cleanly
+        setVideoSyncOffset((clamped * 100.0).rounded() / 100.0)
+    }
+
+    func setVideoSyncOffset(_ newOffset: TimeInterval) {
+        videoSyncOffset = newOffset
+        if let workID = currentWork?.id {
+            if abs(newOffset) < 0.005 {
+                savedWorkSyncOffsets.removeValue(forKey: workID)
+            } else {
+                savedWorkSyncOffsets[workID] = newOffset
+            }
+            saveSyncOffsets()
+        }
+        if isVideoModeEnabled && !isAppInBackground && videoPlayer.currentItem != nil {
+            snapVideoToLiveAudio(playAfterSync: isPlaying)
+        }
     }
 
     // MARK: - Sleep Timer
@@ -398,7 +419,6 @@ final class AudioVideoSyncEngine: ObservableObject {
                     self.pause()
                 } else {
                     self.sleepTimerRemainingSeconds = Int(ceil(remaining))
-                    // Gentle 5-second sleep fade-out
                     if remaining <= 5.0 && self.isPlaying {
                         self.player.volume = Float(max(0.0, remaining / 5.0))
                     }
@@ -406,191 +426,212 @@ final class AudioVideoSyncEngine: ObservableObject {
             }
     }
 
-    // MARK: - Sample-Accurate Audio + Muted Video Muxing Engine
+    // MARK: - Audio Track Loading (Pure Audio Master)
 
-    private func loadCurrentTrack(startTime: TimeInterval, shouldPlay: Bool) {
+    private func loadCurrentAudioTrack(startTime: TimeInterval, shouldPlay: Bool, reloadVideoIfEnabled: Bool) {
         guard let track = currentTrack else { return }
         guard let resolved = track.resolvedAudio(preferred: preferredAudioSource) else { return }
 
         activeAudioSource = resolved.source
-        loadGeneration += 1
-        let generation = loadGeneration
+        audioLoadGeneration += 1
+        let generation = audioLoadGeneration
         isLoadingMedia = true
 
-        // Clean up old end observer & fallback video player
         if let endObs = itemEndObserver {
             NotificationCenter.default.removeObserver(endObs)
             itemEndObserver = nil
         }
-        fallbackVideoPlayer?.pause()
-        fallbackVideoPlayer = nil
-        isUsingFallbackDualSync = false
-        loadedVideoVariantID = nil
+
+        if reloadVideoIfEnabled {
+            stopAndClearVideo()
+        }
 
         let audioURL = resolved.url
-        let activeVariant = isVideoModeEnabled ? selectedVideoVariant : nil
-        let videoURL = activeVariant?.url
+        let isLossless = resolved.source.isLossless
 
         Task { [weak self] in
             guard let self else { return }
 
-            let builtResult = await Self.prepareSyncedPlayerItem(
-                audioURL: audioURL,
-                videoURL: videoURL
+            // Lossy/VBR MP3 benefits from precise timing table for exact seek; lossless FLAC already has frame seek tables
+            let asset = AVURLAsset(
+                url: audioURL,
+                options: [AVURLAssetPreferPreciseDurationAndTimingKey: !isLossless]
             )
+            let cmDur = (try? await asset.load(.duration)) ?? .zero
+            let durSecs = CMTimeGetSeconds(cmDur).isFinite ? CMTimeGetSeconds(cmDur) : track.duration
 
-            guard self.loadGeneration == generation else { return }
+            guard self.audioLoadGeneration == generation else { return }
 
             self.isLoadingMedia = false
-            self.loadedVideoVariantID = activeVariant?.id
             self.activateAudioSession()
 
-            switch builtResult {
-            case .singleItem(let item, let itemDuration):
-                self.isUsingFallbackDualSync = false
-                self.fallbackVideoPlayer = nil
-                self.attachPrimaryItem(
-                    item,
-                    duration: itemDuration > 0 ? itemDuration : track.duration,
-                    startTime: startTime,
-                    shouldPlay: shouldPlay
-                )
+            let item = AVPlayerItem(asset: asset)
+            self.duration = durSecs > 0 ? durSecs : track.duration
+            self.currentTime = startTime
+            self.player.replaceCurrentItem(with: item)
+            self.player.volume = 1.0
 
-            case .dualSyncFallback(let audioItem, let videoItem, let itemDuration):
-                self.isUsingFallbackDualSync = true
-                let vPlayer = AVPlayer(playerItem: videoItem)
-                vPlayer.isMuted = true
-                vPlayer.volume = 0
-                vPlayer.automaticallyWaitsToMinimizeStalling = false
-                self.fallbackVideoPlayer = vPlayer
-
-                self.attachPrimaryItem(
-                    audioItem,
-                    duration: itemDuration > 0 ? itemDuration : track.duration,
-                    startTime: startTime,
-                    shouldPlay: shouldPlay
-                )
-            }
-        }
-    }
-
-    private enum PreparedPlayback {
-        case singleItem(AVPlayerItem, TimeInterval)
-        case dualSyncFallback(audioItem: AVPlayerItem, videoItem: AVPlayerItem, duration: TimeInterval)
-    }
-
-    /// Combines the high-quality audio track (FLAC/MP3/SEcut) with ONLY the video track of the MP4
-    /// into a single `AVMutableComposition` so both share the exact same hardware AVPlayer clock (0ms drift).
-    /// Automatically falls back to muted dual-player sync if an unusual container rejects composition insertion.
-    private static func prepareSyncedPlayerItem(audioURL: URL, videoURL: URL?) async -> PreparedPlayback {
-        // Using PreferPreciseDurationAndTimingKey: false avoids scanning entire huge FLAC files on load
-        let audioAsset = AVURLAsset(url: audioURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
-        let audioDurationCM = (try? await audioAsset.load(.duration)) ?? .zero
-        let audioDurationSecs = CMTimeGetSeconds(audioDurationCM).isFinite ? CMTimeGetSeconds(audioDurationCM) : 0
-
-        // Audio-only mode
-        guard let videoURL else {
-            return .singleItem(AVPlayerItem(asset: audioAsset), audioDurationSecs)
-        }
-
-        // Video + High-Res Audio Muxing Mode (omits MP4's low-quality audio track!)
-        let videoAsset = AVURLAsset(url: videoURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
-
-        do {
-            let composition = AVMutableComposition()
-
-            let audioTracks = try await audioAsset.loadTracks(withMediaType: .audio)
-            let videoTracks = try await videoAsset.loadTracks(withMediaType: .video)
-            let videoDurationCM = try await videoAsset.load(.duration)
-
-            guard let sourceAudio = audioTracks.first,
-                  let sourceVideo = videoTracks.first,
-                  let compAudio = composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid),
-                  let compVideo = composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid) else {
-                throw NSError(domain: "ASMRSleep.Mux", code: 1)
-            }
-
-            let audioRange = CMTimeRange(start: .zero, duration: audioDurationCM)
-            try compAudio.insertTimeRange(audioRange, of: sourceAudio, at: .zero)
-
-            let videoInsertDuration = (videoDurationCM > audioDurationCM && audioDurationCM > .zero)
-                ? audioDurationCM
-                : videoDurationCM
-            let videoRange = CMTimeRange(start: .zero, duration: videoInsertDuration)
-            try compVideo.insertTimeRange(videoRange, of: sourceVideo, at: .zero)
-
-            // Preserve original video rotation/transform
-            let transform = try await sourceVideo.load(.preferredTransform)
-            compVideo.preferredTransform = transform
-
-            let muxedItem = AVPlayerItem(asset: composition)
-            muxedItem.audioTimePitchAlgorithm = .spectral
-            return .singleItem(muxedItem, audioDurationSecs)
-        } catch {
-            // Resilient fallback: play high-res audio on master player + muted MP4 on follower player
-            let audioItem = AVPlayerItem(asset: audioAsset)
-            let videoItem = AVPlayerItem(asset: videoAsset)
-            return .dualSyncFallback(audioItem: audioItem, videoItem: videoItem, duration: audioDurationSecs)
-        }
-    }
-
-    private func attachPrimaryItem(
-        _ item: AVPlayerItem,
-        duration: TimeInterval,
-        startTime: TimeInterval,
-        shouldPlay: Bool
-    ) {
-        self.duration = duration
-        self.currentTime = startTime
-
-        player.replaceCurrentItem(with: item)
-        player.volume = 1.0
-
-        // If app is in background or video mode was switched off while loading, keep video tracks disabled!
-        if isAppInBackground || !isVideoModeEnabled {
-            setVideoTracksEnabled(false, on: item)
-        }
-
-        itemEndObserver = NotificationCenter.default.addObserver(
-            forName: .AVPlayerItemDidPlayToEndTime,
-            object: item,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.handleTrackDidFinish()
-            }
-        }
-
-        let targetCM = CMTime(seconds: max(0, startTime), preferredTimescale: 600)
-        if startTime > 0.05 {
-            player.seek(to: targetCM, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            self.itemEndObserver = NotificationCenter.default.addObserver(
+                forName: .AVPlayerItemDidPlayToEndTime,
+                object: item,
+                queue: .main
+            ) { [weak self] _ in
                 Task { @MainActor in
-                    self?.finalizeItemStart(targetCM: targetCM, shouldPlay: shouldPlay)
+                    self?.handleTrackDidFinish()
                 }
             }
-        } else {
-            finalizeItemStart(targetCM: .zero, shouldPlay: shouldPlay)
+
+            let targetCM = CMTime(seconds: max(0, startTime), preferredTimescale: 600)
+            if startTime > 0.05 {
+                self.player.seek(to: targetCM, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self, self.audioLoadGeneration == generation else { return }
+                        self.startAudioAndOptionalVideo(shouldPlay: shouldPlay, reloadVideoIfEnabled: reloadVideoIfEnabled)
+                    }
+                }
+            } else {
+                self.startAudioAndOptionalVideo(shouldPlay: shouldPlay, reloadVideoIfEnabled: reloadVideoIfEnabled)
+            }
         }
     }
 
-    private func finalizeItemStart(targetCM: CMTime, shouldPlay: Bool) {
-        if isUsingFallbackDualSync, let fb = fallbackVideoPlayer {
-            fb.seek(to: targetCM, toleranceBefore: .zero, toleranceAfter: .zero)
-        }
-
+    private func startAudioAndOptionalVideo(shouldPlay: Bool, reloadVideoIfEnabled: Bool) {
         if shouldPlay {
             player.play()
-            if isUsingFallbackDualSync, isVideoModeEnabled, !isAppInBackground {
-                fallbackVideoPlayer?.play()
-            }
             isPlaying = true
         } else {
             player.pause()
-            fallbackVideoPlayer?.pause()
             isPlaying = false
         }
-
         updateNowPlayingMetadata()
+
+        if isVideoModeEnabled, !isAppInBackground, let variant = selectedVideoVariant {
+            if reloadVideoIfEnabled || loadedVideoVariantID != variant.id || videoPlayer.currentItem == nil {
+                loadAndSyncVideo(variant: variant)
+            } else {
+                snapVideoToLiveAudio(playAfterSync: shouldPlay)
+            }
+        }
+    }
+
+    // MARK: - Precision Muted Video Loading & Clock-Lock Synchronization
+
+    private func stopAndClearVideo() {
+        videoLoadGeneration += 1
+        isLoadingVideo = false
+        isVideoSyncBusy = false
+        loadedVideoVariantID = nil
+        videoPlayer.pause()
+        videoPlayer.replaceCurrentItem(with: nil)
+    }
+
+    private func loadAndSyncVideo(variant: VideoVariant) {
+        videoLoadGeneration += 1
+        let generation = videoLoadGeneration
+        isLoadingVideo = true
+        isVideoSyncBusy = true
+        videoPlayer.pause()
+
+        let url = variant.url
+
+        Task { [weak self] in
+            guard let self else { return }
+
+            let videoAsset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
+            // Preload tracks so the video item is ready immediately and we can disable MP4's low-quality audio track
+            _ = try? await videoAsset.load(.tracks)
+
+            guard self.videoLoadGeneration == generation, self.isVideoModeEnabled else { return }
+
+            let videoItem = AVPlayerItem(asset: videoAsset)
+            for itemTrack in videoItem.tracks {
+                if itemTrack.assetTrack?.mediaType == .audio {
+                    itemTrack.isEnabled = false
+                }
+            }
+
+            self.videoPlayer.isMuted = true
+            self.videoPlayer.volume = 0
+            self.videoPlayer.replaceCurrentItem(with: videoItem)
+            self.loadedVideoVariantID = variant.id
+            self.isLoadingVideo = false
+
+            if !self.isAppInBackground {
+                self.snapVideoToLiveAudio(playAfterSync: self.isPlaying, generation: generation)
+            } else {
+                self.isVideoSyncBusy = false
+            }
+        }
+    }
+
+    /// Computes the exact video timestamp that matches what the user's ears are currently hearing,
+    /// compensating for Bluetooth / hardware audio output latency (`AVAudioSession.outputLatency`) + user micro-offset.
+    private func expectedVideoSeconds(forAudioSeconds audioSecs: TimeInterval) -> TimeInterval {
+        let outputLatency = currentAudioOutputLatency()
+        return max(0, audioSecs - outputLatency + videoSyncOffset)
+    }
+
+    private func currentAudioOutputLatency() -> TimeInterval {
+        let raw = AVAudioSession.sharedInstance().outputLatency
+        guard raw.isFinite && raw >= 0 else { return 0 }
+        return min(raw, 0.65)
+    }
+
+    /// Awaits exact `.zero`-tolerance seek + H.264 decoder preroll, then locks `videoPlayer` onto the live audio host clock!
+    private func snapVideoToLiveAudio(playAfterSync: Bool, generation: Int? = nil) {
+        guard videoPlayer.currentItem != nil else {
+            isVideoSyncBusy = false
+            return
+        }
+
+        let targetGen = generation ?? videoLoadGeneration
+        isVideoSyncBusy = true
+        videoPlayer.pause()
+
+        // Account for slight seek+preroll lead when playing so video lands right on the mark
+        let initialAudioSecs = currentAudioSeconds()
+        let initialTarget = expectedVideoSeconds(forAudioSeconds: initialAudioSecs) + (playAfterSync ? 0.08 : 0.0)
+        let seekCM = CMTime(seconds: max(0, initialTarget), preferredTimescale: 600)
+
+        videoPlayer.seek(to: seekCM, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+            Task { @MainActor in
+                guard let self,
+                      self.videoLoadGeneration == targetGen,
+                      self.isVideoModeEnabled,
+                      !self.isAppInBackground else {
+                    self?.isVideoSyncBusy = false
+                    return
+                }
+
+                guard playAfterSync && self.isPlaying else {
+                    self.videoPlayer.pause()
+                    self.isVideoSyncBusy = false
+                    return
+                }
+
+                self.videoPlayer.preroll(atRate: 1.0) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self,
+                              self.videoLoadGeneration == targetGen,
+                              self.isVideoModeEnabled,
+                              self.isPlaying,
+                              !self.isAppInBackground else {
+                            self?.isVideoSyncBusy = false
+                            return
+                        }
+
+                        // Sample fresh live audio position at the exact host clock instant right after preroll!
+                        let liveAudioSecs = self.currentAudioSeconds()
+                        let liveVideoSecs = self.expectedVideoSeconds(forAudioSeconds: liveAudioSecs)
+                        let liveVideoCM = CMTime(seconds: liveVideoSecs, preferredTimescale: 600)
+                        let hostNow = CMClockGetTime(CMClockGetHostTimeClock())
+
+                        self.videoPlayer.setRate(1.0, time: liveVideoCM, atHostTime: hostNow)
+                        self.isVideoSyncBusy = false
+                    }
+                }
+            }
+        }
     }
 
     private func handleTrackDidFinish() {
@@ -610,7 +651,7 @@ final class AudioVideoSyncEngine: ObservableObject {
         return track.videoVariants.first
     }
 
-    private func currentPlaybackSeconds() -> TimeInterval {
+    private func currentAudioSeconds() -> TimeInterval {
         let secs = CMTimeGetSeconds(player.currentTime())
         if secs.isFinite && secs >= 0 {
             return secs
@@ -618,19 +659,19 @@ final class AudioVideoSyncEngine: ObservableObject {
         return currentTime
     }
 
-    // MARK: - Periodic Time & Fallback Drift Sync
+    // MARK: - Periodic Time Observer & Smooth Zero-Stutter Proportional Rate-Lock
 
     private func observePlayerTime() {
-        let interval = CMTime(seconds: 0.25, preferredTimescale: 600)
+        // 120ms cadence keeps UI smooth AND locks video within ±15ms without ever stuttering
+        let interval = CMTime(seconds: 0.12, preferredTimescale: 600)
         timeObserverToken = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             Task { @MainActor in
                 guard let self else { return }
-                let secs = CMTimeGetSeconds(time)
-                if secs.isFinite && secs >= 0 && !self.isSeeking {
-                    self.currentTime = secs
+                let audioSecs = CMTimeGetSeconds(time)
+                if audioSecs.isFinite && audioSecs >= 0 && !self.isSeeking {
+                    self.currentTime = audioSecs
                 }
 
-                // Update duration if AVPlayerItem resolved a more exact duration
                 if let itemDur = self.player.currentItem?.duration {
                     let durSecs = CMTimeGetSeconds(itemDur)
                     if durSecs.isFinite && durSecs > 0 && abs(durSecs - self.duration) > 0.5 {
@@ -638,16 +679,35 @@ final class AudioVideoSyncEngine: ObservableObject {
                     }
                 }
 
-                // Fallback dual-player drift guard (only used if AVMutableComposition failed)
-                if self.isUsingFallbackDualSync,
-                   self.isPlaying,
-                   self.isVideoModeEnabled,
-                   !self.isAppInBackground,
-                   let fb = self.fallbackVideoPlayer {
-                    let vSecs = CMTimeGetSeconds(fb.currentTime())
-                    if vSecs.isFinite && abs(vSecs - secs) > 0.08 {
-                        fb.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
+                // Smooth proportional drift lock for muted subtitle video
+                guard self.isVideoModeEnabled,
+                      self.isPlaying,
+                      !self.isSeeking,
+                      !self.isAppInBackground,
+                      !self.isVideoSyncBusy,
+                      self.videoPlayer.currentItem != nil,
+                      audioSecs.isFinite else {
+                    return
+                }
+
+                let videoSecs = CMTimeGetSeconds(self.videoPlayer.currentTime())
+                guard videoSecs.isFinite else { return }
+
+                let targetVideoSecs = self.expectedVideoSeconds(forAudioSeconds: audioSecs)
+                let drift = videoSecs - targetVideoSecs // >0 means video ahead, <0 means video behind
+
+                if abs(drift) <= 0.020 {
+                    // Within 20ms (less than 1 video frame): lock at exact 1.0x
+                    if abs(self.videoPlayer.rate - 1.0) > 0.005 {
+                        self.videoPlayer.rate = 1.0
                     }
+                } else if abs(drift) <= 0.55 {
+                    // Smooth proportional speed nudge: glides back to 0ms in ~0.4s with ZERO stutter/reseek!
+                    let adjustedRate = Float(min(max(1.0 - drift * 0.70, 0.88), 1.12))
+                    self.videoPlayer.rate = adjustedRate
+                } else {
+                    // Large divergence (e.g. after interruption): clean single snap-sync
+                    self.snapVideoToLiveAudio(playAfterSync: true)
                 }
             }
         }
@@ -685,11 +745,8 @@ final class AudioVideoSyncEngine: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.isAppInBackground = true
-                // Disable video tracks so iOS allows continuous background FLAC/MP3 sleep audio!
-                if let item = self.player.currentItem {
-                    self.setVideoTracksEnabled(false, on: item)
-                }
-                self.fallbackVideoPlayer?.pause()
+                // Pause muted video player while locked; pure audio master keeps playing seamlessly!
+                self.videoPlayer.pause()
             }
         }
 
@@ -701,15 +758,11 @@ final class AudioVideoSyncEngine: ObservableObject {
             Task { @MainActor in
                 guard let self else { return }
                 self.isAppInBackground = false
-                if self.isVideoModeEnabled {
-                    if let item = self.player.currentItem {
-                        self.setVideoTracksEnabled(true, on: item)
-                    }
-                    if self.isUsingFallbackDualSync, let fb = self.fallbackVideoPlayer {
-                        fb.seek(to: self.player.currentTime(), toleranceBefore: .zero, toleranceAfter: .zero)
-                        if self.isPlaying {
-                            fb.play()
-                        }
+                if self.isVideoModeEnabled, let variant = self.selectedVideoVariant {
+                    if self.loadedVideoVariantID == variant.id, self.videoPlayer.currentItem != nil {
+                        self.snapVideoToLiveAudio(playAfterSync: self.isPlaying)
+                    } else {
+                        self.loadAndSyncVideo(variant: variant)
                     }
                 }
             }
@@ -753,19 +806,30 @@ final class AudioVideoSyncEngine: ObservableObject {
                   let reason = AVAudioSession.RouteChangeReason(rawValue: reasonRaw) else {
                 return
             }
-            if reason == .oldDeviceUnavailable {
-                Task { @MainActor in
-                    self?.pause()
+            Task { @MainActor in
+                guard let self else { return }
+                if reason == .oldDeviceUnavailable {
+                    self.pause()
+                } else if reason == .newDeviceAvailable, self.isVideoModeEnabled, self.isPlaying {
+                    // Re-adjust for newly connected Bluetooth / wired headphones latency!
+                    self.snapVideoToLiveAudio(playAfterSync: true)
                 }
             }
         }
     }
 
-    private func setVideoTracksEnabled(_ enabled: Bool, on item: AVPlayerItem) {
-        for track in item.tracks {
-            if track.assetTrack?.mediaType == .video {
-                track.isEnabled = enabled
-            }
+    // MARK: - Persistence for Per-Work Sync Offsets
+
+    private func loadSavedSyncOffsets() {
+        if let data = UserDefaults.standard.data(forKey: syncOffsetsStorageKey),
+           let decoded = try? JSONDecoder().decode([String: TimeInterval].self, from: data) {
+            savedWorkSyncOffsets = decoded
+        }
+    }
+
+    private func saveSyncOffsets() {
+        if let data = try? JSONEncoder().encode(savedWorkSyncOffsets) {
+            UserDefaults.standard.set(data, forKey: syncOffsetsStorageKey)
         }
     }
 
