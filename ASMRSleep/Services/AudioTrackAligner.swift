@@ -310,13 +310,14 @@ final class AudioTrackAligner {
             return nil
         }
 
-        // Normalize to zero-mean, unit-energy for Normalized Cross-Correlation
+        // Normalize to zero-mean for Normalized Cross-Correlation (separate output buffer for Swift exclusivity)
         var mean: Float = 0
         vDSP_meanv(envelope, 1, &mean, vDSP_Length(envelope.count))
         var negMean = -mean
-        vDSP_vsadd(envelope, 1, &negMean, &envelope, 1, vDSP_Length(envelope.count))
+        var centered = [Float](repeating: 0, count: envelope.count)
+        vDSP_vsadd(envelope, 1, &negMean, &centered, 1, vDSP_Length(envelope.count))
 
-        return envelope
+        return centered
     }
 
     /// Computes exact Normalized Cross-Correlation C(L) = sum_n ref[n] * tgt[n + L] via Accelerate Radix-2 Real FFT.
