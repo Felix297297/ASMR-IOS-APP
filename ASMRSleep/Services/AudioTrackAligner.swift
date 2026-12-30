@@ -1,5 +1,6 @@
 import Foundation
 import AVFoundation
+import CoreMedia
 import Accelerate
 
 /// Represents a linear timeline mapping from a track's Reference timeline (e.g. Video MP4 / MP3)
@@ -344,73 +345,60 @@ final class AudioTrackAligner {
         }
         defer { vDSP_destroy_fftsetup(fftSetup) }
 
-        var paddedR = [Float](repeating: 0, count: fftSize)
-        var paddedT = [Float](repeating: 0, count: fftSize)
-        for i in 0..<len {
-            paddedR[i] = ref[i]
-            paddedT[i] = tgt[i]
+        let rReal = UnsafeMutablePointer<Float>.allocate(capacity: halfN)
+        let rImag = UnsafeMutablePointer<Float>.allocate(capacity: halfN)
+        let tReal = UnsafeMutablePointer<Float>.allocate(capacity: halfN)
+        let tImag = UnsafeMutablePointer<Float>.allocate(capacity: halfN)
+        let cReal = UnsafeMutablePointer<Float>.allocate(capacity: halfN)
+        let cImag = UnsafeMutablePointer<Float>.allocate(capacity: halfN)
+        defer {
+            rReal.deallocate()
+            rImag.deallocate()
+            tReal.deallocate()
+            tImag.deallocate()
+            cReal.deallocate()
+            cImag.deallocate()
         }
 
-        var rReal = [Float](repeating: 0, count: halfN)
-        var rImag = [Float](repeating: 0, count: halfN)
-        var tReal = [Float](repeating: 0, count: halfN)
-        var tImag = [Float](repeating: 0, count: halfN)
-        var cReal = [Float](repeating: 0, count: halfN)
-        var cImag = [Float](repeating: 0, count: halfN)
+        // Pack interleaved real samples into split-complex format (even -> real, odd -> imag)
+        for i in 0..<halfN {
+            let idxEven = i * 2
+            let idxOdd = idxEven + 1
+            rReal[i] = idxEven < len ? ref[idxEven] : 0
+            rImag[i] = idxOdd < len ? ref[idxOdd] : 0
+            tReal[i] = idxEven < len ? tgt[idxEven] : 0
+            tImag[i] = idxOdd < len ? tgt[idxOdd] : 0
+        }
+
+        var splitR = DSPSplitComplex(realp: rReal, imagp: rImag)
+        var splitT = DSPSplitComplex(realp: tReal, imagp: tImag)
+        var splitC = DSPSplitComplex(realp: cReal, imagp: cImag)
+
+        // Forward Real FFTs
+        vDSP_fft_zrip(fftSetup, &splitR, 1, log2n, FFTDirection(kFFTDirection_Forward))
+        vDSP_fft_zrip(fftSetup, &splitT, 1, log2n, FFTDirection(kFFTDirection_Forward))
+
+        // Multiply conj(FFT(R)) * FFT(T) in packed real-FFT format
+        // Index 0 stores (DC, Nyquist) as two pure reals
+        cReal[0] = rReal[0] * tReal[0]
+        cImag[0] = rImag[0] * tImag[0]
+        for k in 1..<halfN {
+            let ar = rReal[k]
+            let ai = rImag[k]
+            let br = tReal[k]
+            let bi = tImag[k]
+            // (ar - i*ai)(br + i*bi)
+            cReal[k] = ar * br + ai * bi
+            cImag[k] = ar * bi - ai * br
+        }
+
+        // Inverse Real FFT
+        vDSP_fft_zrip(fftSetup, &splitC, 1, log2n, FFTDirection(kFFTDirection_Inverse))
+
         var corrOut = [Float](repeating: 0, count: fftSize)
-
-        rReal.withUnsafeMutableBufferPointer { rRealBuf in
-            rImag.withUnsafeMutableBufferPointer { rImagBuf in
-                tReal.withUnsafeMutableBufferPointer { tRealBuf in
-                    tImag.withUnsafeMutableBufferPointer { tImagBuf in
-                        cReal.withUnsafeMutableBufferPointer { cRealBuf in
-                            cImag.withUnsafeMutableBufferPointer { cImagBuf in
-                                var splitR = DSPSplitComplex(realp: rRealBuf.baseAddress!, imagp: rImagBuf.baseAddress!)
-                                var splitT = DSPSplitComplex(realp: tRealBuf.baseAddress!, imagp: tImagBuf.baseAddress!)
-                                var splitC = DSPSplitComplex(realp: cRealBuf.baseAddress!, imagp: cImagBuf.baseAddress!)
-
-                                paddedR.withUnsafeBufferPointer { ptr in
-                                    ptr.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: halfN) { complexPtr in
-                                        vDSP_ctoz(complexPtr, 2, &splitR, 1, vDSP_Length(halfN))
-                                    }
-                                }
-                                paddedT.withUnsafeBufferPointer { ptr in
-                                    ptr.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: halfN) { complexPtr in
-                                        vDSP_ctoz(complexPtr, 2, &splitT, 1, vDSP_Length(halfN))
-                                    }
-                                }
-
-                                // Forward FFTs
-                                vDSP_fft_zrip(fftSetup, &splitR, 1, log2n, FFTDirection(FFT_FORWARD))
-                                vDSP_fft_zrip(fftSetup, &splitT, 1, log2n, FFTDirection(FFT_FORWARD))
-
-                                // Multiply conj(FFT(R)) * FFT(T) in packed real-FFT format
-                                // Index 0 stores (DC, Nyquist) as two pure reals
-                                cRealBuf[0] = rRealBuf[0] * tRealBuf[0]
-                                cImagBuf[0] = rImagBuf[0] * tImagBuf[0]
-                                for k in 1..<halfN {
-                                    let ar = rRealBuf[k]
-                                    let ai = rImagBuf[k]
-                                    let br = tRealBuf[k]
-                                    let bi = tImagBuf[k]
-                                    // (ar - i*ai)(br + i*bi)
-                                    cRealBuf[k] = ar * br + ai * bi
-                                    cImagBuf[k] = ar * bi - ai * br
-                                }
-
-                                // Inverse FFT
-                                vDSP_fft_zrip(fftSetup, &splitC, 1, log2n, FFTDirection(FFT_INVERSE))
-
-                                corrOut.withUnsafeMutableBufferPointer { outPtr in
-                                    outPtr.baseAddress!.withMemoryRebound(to: DSPComplex.self, capacity: halfN) { complexOut in
-                                        vDSP_ztoc(&splitC, 1, complexOut, 2, vDSP_Length(halfN))
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        for i in 0..<halfN {
+            corrOut[i * 2] = cReal[i]
+            corrOut[i * 2 + 1] = cImag[i]
         }
 
         // Search lags within [-maxLagBins, +maxLagBins]

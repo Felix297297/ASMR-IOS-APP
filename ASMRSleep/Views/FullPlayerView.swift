@@ -610,7 +610,7 @@ struct FullPlayerView: View {
                             Button {
                                 engine.alignCurrentTrackSources(forceRecompute: true)
                             } label: {
-                                Label("重新自動對齊所有音軌 (MP3 / FLAC / SEcut)", systemImage: "waveform.badge.magnifyingglass")
+                                Label("重新自動對齊所有音軌 (MP3 / FLAC / SEcut)", systemImage: "arrow.triangle.2.circlepath")
                                     .font(.caption)
                             }
                             .buttonStyle(.bordered)
