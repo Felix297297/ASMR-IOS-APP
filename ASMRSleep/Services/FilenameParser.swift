@@ -1,0 +1,243 @@
+import Foundation
+
+struct ParsedTrackName {
+    let number: Int?
+    let title: String
+    let normalizedKey: String
+}
+
+enum FilenameParser {
+    // Supported media extensions
+    static let losslessExtensions: Set<String> = ["flac", "wav", "aiff", "aif", "alac"]
+    static let lossyAudioExtensions: Set<String> = ["mp3", "m4a", "aac", "ogg", "opus"]
+    static let allAudioExtensions: Set<String> = losslessExtensions.union(lossyAudioExtensions)
+    static let videoExtensions: Set<String> = ["mp4", "mov", "m4v"]
+    static let imageExtensions: Set<String> = ["jpg", "jpeg", "png", "webp", "heic"]
+
+    /// Extract circle name from bracketed folder name such as `[社團名]`, `［社團名］`, `【社團名】`.
+    static func extractBracketedCircle(from folderName: String) -> String? {
+        let trimmed = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let patterns = [
+            #"^\s*[\[［【]([^\]］】]+)[\]］】]\s*$"#,
+            #"^\s*[\[［【]([^\]］】]+)[\]］】]"#
+        ]
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern),
+               let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+               let range = Range(match.range(at: 1), in: trimmed) {
+                let candidate = String(trimmed[range]).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !candidate.isEmpty {
+                    return candidate
+                }
+            }
+        }
+        return nil
+    }
+
+    /// If a work folder is named `[Circle] Work Title`, splits into `(circle, title)`.
+    static func splitCircleAndWorkTitle(from folderName: String) -> (circle: String?, workTitle: String) {
+        let trimmed = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pattern = #"^\s*[\[［【]([^\]］】]+)[\]］】]\s*(.+)$"#
+        if let regex = try? NSRegularExpression(pattern: pattern),
+           let match = regex.firstMatch(in: trimmed, range: NSRange(trimmed.startIndex..., in: trimmed)),
+           let circleRange = Range(match.range(at: 1), in: trimmed),
+           let titleRange = Range(match.range(at: 2), in: trimmed) {
+            let circle = String(trimmed[circleRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = String(trimmed[titleRange]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !circle.isEmpty && !title.isEmpty {
+                return (circle, title)
+            }
+        }
+        return (nil, trimmed)
+    }
+
+    /// Automatically extracts a clean human-readable title and track number from DLsite audio filenames.
+    /// Examples (from user reference):
+    /// - `track00_標題復述.mp3` -> (0, "標題復述")
+    /// - `track01_莉子還想玩.mp3` -> (1, "莉子還想玩")
+    /// - `track07_預告下期節目.mp3` -> (7, "預告下期節目")
+    /// - `01. プロローグ.flac` -> (1, "プロローグ")
+    /// - `Tr02_耳かき.mp3` -> (2, "耳かき")
+    static func parseTrackFilename(_ fileName: String) -> ParsedTrackName {
+        let stem = URL(fileURLWithPath: fileName).deletingPathExtension().lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Strip optional leading RJ code like `RJ123456_` or `[RJ123456] `
+        var working = stem
+        if let rjRegex = try? NSRegularExpression(pattern: #"^(?:[\[［【]?RJ\d+[\]］】]?[\s_\-\.]+)"#, options: [.caseInsensitive]) {
+            let fullRange = NSRange(working.startIndex..., in: working)
+            working = rjRegex.stringByReplacingMatches(in: working, range: fullRange, withTemplate: "")
+        }
+
+        // Patterns to capture track number and the remaining title
+        let patterns: [String] = [
+            // track01_Title, Track 01 - Title, tr01_Title, ch01_Title, chapter01_Title, part01_Title, #01_Title
+            #"^(?:track|tr|chapter|chap|ch|part|disc|ep|no|#)\s*\.?\s*(\d{1,3})\s*[_\-\.\s　：:、]+(.+)$"#,
+            // [01] Title, 【01】Title, (01) Title
+            #"^[\[［【\(（]\s*(?:track|tr|ch)?\s*(\d{1,3})\s*[\]］】\)）]\s*[_\-\.\s　：:、]*(.+)$"#,
+            // 01_Title, 01. Title, 01 - Title, 01 Title
+            #"^(\d{1,3})\s*[_\-\.\s　：:、]+(.+)$"#,
+            // 01Title (when digits immediately precede CJK characters)
+            #"^(\d{1,3})([^\d\s_\-\.].+)$"#
+        ]
+
+        for pattern in patterns {
+            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+               let match = regex.firstMatch(in: working, range: NSRange(working.startIndex..., in: working)),
+               let numRange = Range(match.range(at: 1), in: working),
+               let titleRange = Range(match.range(at: 2), in: working) {
+                let number = Int(working[numRange])
+                let cleaned = cleanTitleText(String(working[titleRange]))
+                if !cleaned.isEmpty {
+                    return ParsedTrackName(
+                        number: number,
+                        title: cleaned,
+                        normalizedKey: normalizeForMatching(cleaned)
+                    )
+                }
+            }
+        }
+
+        // Handle bare numbered files like `track01.mp3` or `chapter01.mp4`
+        if let bareRegex = try? NSRegularExpression(pattern: #"^(?:track|tr|chapter|chap|ch|part)?\s*\.?\s*(\d{1,3})$"#, options: [.caseInsensitive]),
+           let match = bareRegex.firstMatch(in: working, range: NSRange(working.startIndex..., in: working)),
+           let numRange = Range(match.range(at: 1), in: working),
+           let num = Int(working[numRange]) {
+            let fallbackTitle = String(format: "Track %02d", num)
+            return ParsedTrackName(number: num, title: fallbackTitle, normalizedKey: normalizeForMatching(working))
+        }
+
+        let cleaned = cleanTitleText(working)
+        let finalTitle = cleaned.isEmpty ? stem : cleaned
+        return ParsedTrackName(
+            number: extractLeadingOrEmbeddedNumber(from: working),
+            title: finalTitle,
+            normalizedKey: normalizeForMatching(finalTitle)
+        )
+    }
+
+    static func cleanTitleText(_ raw: String) -> String {
+        var text = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "_-.")))
+        // Collapse repeated underscores into spaces when appropriate
+        if text.contains("_") && !text.contains(" ") {
+            text = text.replacingOccurrences(of: "_", with: " ")
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func extractLeadingOrEmbeddedNumber(from text: String) -> Int? {
+        let pattern = #"(?:track|tr|chapter|chap|ch|part|ep|no)?\s*(\d{1,3})"#
+        if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)),
+           let numRange = Range(match.range(at: 1), in: text) {
+            return Int(text[numRange])
+        }
+        return nil
+    }
+
+    /// Parses subtitle video filenames like `chapter01.mp4`, `chapter01_Japanese.mp4`, `預告下期節目雙重日文.mp4`.
+    static func parseVideoInfo(fileName: String) -> (number: Int?, displayLabel: String, variantKey: String, normalizedStem: String) {
+        let stem = URL(fileURLWithPath: fileName).deletingPathExtension().lastPathComponent
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = stem.lowercased()
+
+        // Detect track/chapter number if present (e.g. chapter01 -> 1)
+        var parsedNum: Int? = nil
+        let numPattern = #"(?:chapter|chap|ch|track|tr|ep|part)?\s*0*(\d{1,3})(?!\d)"#
+        if let regex = try? NSRegularExpression(pattern: numPattern, options: [.caseInsensitive]),
+           let match = regex.firstMatch(in: stem, range: NSRange(stem.startIndex..., in: stem)),
+           let r = Range(match.range(at: 1), in: stem) {
+            parsedNum = Int(stem[r])
+        }
+
+        // Detect variant language/type key so preference persists across tracks!
+        let variantKey: String
+        let tagSuffix: String?
+        if lower.contains("雙重") || lower.contains("双重") || lower.contains("dual") || lower.contains("bilingual") || lower.contains("中日") {
+            variantKey = "dual"
+            tagSuffix = "雙語字幕"
+        } else if lower.contains("japanese") || lower.contains("_jp") || lower.contains("jpn") || lower.contains("日文") || lower.contains("日本語") {
+            variantKey = "japanese"
+            tagSuffix = "日文字幕"
+        } else if lower.contains("chinese") || lower.contains("cht") || lower.contains("chs") || lower.contains("_cn") || lower.contains("_tw") || lower.contains("中文") || lower.contains("繁體") || lower.contains("簡體") {
+            variantKey = "chinese"
+            tagSuffix = "中文字幕"
+        } else if lower.contains("english") || lower.contains("_en") || lower.contains("英文") {
+            variantKey = "english"
+            tagSuffix = "英文字幕"
+        } else {
+            variantKey = "default"
+            tagSuffix = nil
+        }
+
+        let displayLabel: String
+        if let tag = tagSuffix {
+            displayLabel = "\(stem) (\(tag))"
+        } else {
+            displayLabel = stem
+        }
+
+        return (parsedNum, displayLabel, variantKey, normalizeForMatching(stem))
+    }
+
+    static func normalizeForMatching(_ text: String) -> String {
+        var s = text.lowercased()
+        // Remove common language suffixes so `預告下期節目雙重日文` matches `預告下期節目`
+        let stripTokens = [
+            "雙重日文", "双重日文", "雙語", "双语", "日文", "日本語", "中文", "繁體", "簡體",
+            "japanese", "chinese", "english", "bilingual", "dual", "sub", "subtitle",
+            "_jp", "_cn", "_tw", "_en", "jpn", "cht", "chs"
+        ]
+        for token in stripTokens {
+            s = s.replacingOccurrences(of: token, with: "")
+        }
+        let allowed = CharacterSet.alphanumerics
+        return s.unicodeScalars.filter { allowed.contains($0) }.map(String.init).joined()
+    }
+
+    /// Classifies a Level-3 folder inside a DLsite work folder.
+    enum SubfolderCategory {
+        case mp3
+        case flac
+        case seCut
+        case video
+        case image
+        case other
+    }
+
+    static func classifySubfolder(name: String) -> SubfolderCategory {
+        let lower = name.lowercased()
+
+        // Video / Subtitle video folders
+        let videoKeywords = ["字幕", "視頻", "视频", "動画", "video", "movie", "mp4", "映像"]
+        if videoKeywords.contains(where: { lower.contains($0) }) {
+            return .video
+        }
+
+        // SEcut folders (e.g., `03_SEcut`, `SEcut (效果音なし)`, `SEカット`, `効果音カット`)
+        let seCutKeywords = ["secut", "se_cut", "se-cut", "se cut", "seカット", "効果音なし", "效果音なし", "効果音カット", "效果音cut", "無效果音", "无效果音"]
+        if seCutKeywords.contains(where: { lower.contains($0) }) || (lower.contains("cut") && (lower.contains("se") || lower.contains("効果") || lower.contains("效果"))) {
+            return .seCut
+        }
+
+        // FLAC / Lossless folders
+        let flacKeywords = ["flac", "wav", "alac", "lossless", "無損", "无损", "ロスレス", "ハイレゾ", "高音質"]
+        if flacKeywords.contains(where: { lower.contains($0) }) {
+            return .flac
+        }
+
+        // MP3 folders
+        let mp3Keywords = ["mp3", "m4a", "aac", "ogg"]
+        if mp3Keywords.contains(where: { lower.contains($0) }) {
+            return .mp3
+        }
+
+        // Image / cover folders
+        let imageKeywords = ["cover", "image", "img", "画像", "圖片", "图片", "イラスト", "ジャケット", "jacket"]
+        if imageKeywords.contains(where: { lower.contains($0) }) {
+            return .image
+        }
+
+        return .other
+    }
+}

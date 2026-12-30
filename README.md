@@ -45,7 +45,7 @@
    git add .
    git commit -m "Initial commit: ASMR Sleep iOS app"
    git branch -M main
-   git remote add origin https://github.com/你的帳號/你的倉庫名.git
+   git remote add origin https://github.com/Felix297297/ASMR-IOS-APP.git
    git push -u origin main
    ```
 3. 打開 GitHub 網頁 → 點選上方 **Actions** 分頁 → 等待 **Build iOS IPA** 工作流程跑完（約 2～4 分鐘）。
