@@ -7,6 +7,7 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var works: [WorkItem] = []
     @Published private(set) var importedFolders: [ImportedFolderBookmark] = []
     @Published private(set) var customCoverURLs: [String: URL] = [:]
+    @Published private(set) var hiddenWorkIDs: Set<String> = []
     @Published var isScanning: Bool = false
     @Published var searchText: String = ""
     @Published var lastErrorMessage: String?
@@ -14,6 +15,7 @@ final class LibraryStore: ObservableObject {
     private let bookmarksKey = "asmrsleep.importedBookmarks.v1"
     private let workDatesKey = "asmrsleep.workDateAdded.v1"
     private let customCoversKey = "asmrsleep.customCovers.v1"
+    private let hiddenWorksKey = "asmrsleep.hiddenWorks.v1"
 
     /// Active security-scoped URLs kept open while the app is running
     private var activeScopedURLs: [UUID: URL] = [:]
@@ -152,6 +154,44 @@ final class LibraryStore: ObservableObject {
         return fallbackURL
     }
 
+    // MARK: - Delete / Remove Work
+
+    /// Removes a work from the App library without deleting the user's original files on disk.
+    func removeWorkFromLibrary(_ work: WorkItem) {
+        hiddenWorkIDs.insert(work.id)
+        saveHiddenWorks()
+        _ = removeCustomCover(for: work)
+        works.removeAll { $0.id == work.id }
+    }
+
+    /// Permanently deletes the work's folder from disk (when writable) and removes it from the library.
+    func deleteWorkPermanently(_ work: WorkItem) {
+        do {
+            if FileManager.default.fileExists(atPath: work.folderURL.path) {
+                try FileManager.default.removeItem(at: work.folderURL)
+            }
+            _ = removeCustomCover(for: work)
+            workDateMap.removeValue(forKey: work.id)
+            saveWorkDates()
+            hiddenWorkIDs.remove(work.id)
+            saveHiddenWorks()
+            works.removeAll { $0.id == work.id }
+        } catch {
+            // If disk deletion is denied by iOS sandbox, inform user and remove from library view
+            lastErrorMessage = "無法刪除原始資料夾（可能為唯讀權限），已改為從 App 列表移除：\(error.localizedDescription)"
+            removeWorkFromLibrary(work)
+        }
+    }
+
+    /// Restores any previously removed (hidden) works on next scan.
+    func restoreHiddenWorks() {
+        hiddenWorkIDs.removeAll()
+        saveHiddenWorks()
+        Task {
+            await rescanLibrary()
+        }
+    }
+
     private func applyCoverUpdateInWorks(workID: String, newCoverURL: URL?) {
         guard let index = works.firstIndex(where: { $0.id == workID }) else { return }
         let old = works[index]
@@ -274,6 +314,7 @@ final class LibraryStore: ObservableObject {
         var finalWorks: [WorkItem] = []
 
         for work in allDiscoveredWorks {
+            guard !hiddenWorkIDs.contains(work.id) else { continue }
             if updatedMap[work.id] == nil {
                 updatedMap[work.id] = work.dateAdded
             }
@@ -347,6 +388,17 @@ final class LibraryStore: ObservableObject {
                 }
             }
             customCoverURLs = resolvedURLs
+        }
+
+        if let data = UserDefaults.standard.data(forKey: hiddenWorksKey),
+           let decoded = try? JSONDecoder().decode(Set<String>.self, from: data) {
+            hiddenWorkIDs = decoded
+        }
+    }
+
+    private func saveHiddenWorks() {
+        if let data = try? JSONEncoder().encode(hiddenWorkIDs) {
+            UserDefaults.standard.set(data, forKey: hiddenWorksKey)
         }
     }
 

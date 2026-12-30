@@ -256,6 +256,16 @@ struct FolderManagerSheet: View {
                     }
                 }
 
+                if !library.hiddenWorkIDs.isEmpty {
+                    Section("已從列表移除的作品") {
+                        Button {
+                            library.restoreHiddenWorks()
+                        } label: {
+                            Label("恢復顯示已移除的 \(library.hiddenWorkIDs.count) 部作品", systemImage: "arrow.uturn.backward")
+                        }
+                    }
+                }
+
                 Section("本機自動掃描資料夾") {
                     VStack(alignment: .leading, spacing: 6) {
                         Text("「我的 iPhone」→「ASMR Sleep」→「Works」")

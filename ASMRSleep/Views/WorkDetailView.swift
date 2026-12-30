@@ -17,6 +17,7 @@ struct WorkDetailView: View {
     @State private var showCoverSourceDialog: Bool = false
     @State private var showPhotoLibraryPicker: Bool = false
     @State private var showDocumentImagePicker: Bool = false
+    @State private var showDeleteConfirmDialog: Bool = false
 
     private var effectiveCoverURL: URL? {
         library.coverURL(for: work)
@@ -250,6 +251,14 @@ struct WorkDetailView: View {
                             }
                         }
                     }
+
+                    Section {
+                        Button(role: .destructive) {
+                            showDeleteConfirmDialog = true
+                        } label: {
+                            Label("刪除作品", systemImage: "trash")
+                        }
+                    }
                 } label: {
                     Image(systemName: "ellipsis")
                         .font(.body.weight(.semibold))
@@ -280,6 +289,21 @@ struct WorkDetailView: View {
                 }
             }
             Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog("確定要刪除此作品？", isPresented: $showDeleteConfirmDialog, titleVisibility: .visible) {
+            Button("僅從 App 移除（保留檔案）", role: .destructive) {
+                engine.stopIfPlaying(workID: work.id)
+                library.removeWorkFromLibrary(work)
+                dismiss()
+            }
+            Button("永久刪除整個作品資料夾", role: .destructive) {
+                engine.stopIfPlaying(workID: work.id)
+                library.deleteWorkPermanently(work)
+                dismiss()
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("「\(work.title)」")
         }
         .sheet(isPresented: $showPhotoLibraryPicker) {
             PhotoLibraryImagePicker { image in

@@ -85,6 +85,7 @@ final class AudioVideoSyncEngine: ObservableObject {
     private var videoLoadGeneration: Int = 0
     private var loadedVideoVariantID: String?
     private var isVideoSyncBusy: Bool = false
+    private var videoStatusObservation: NSKeyValueObservation?
 
     private var cachedArtworkImage: UIImage?
     private var cachedArtworkPath: String?
@@ -210,7 +211,7 @@ final class AudioVideoSyncEngine: ObservableObject {
         updateNowPlayingPlaybackState()
 
         if isVideoModeEnabled, !isAppInBackground, let variant = selectedVideoVariant {
-            if loadedVideoVariantID == variant.id, videoPlayer.currentItem != nil {
+            if loadedVideoVariantID == variant.id, videoPlayer.currentItem?.status == .readyToPlay {
                 snapVideoToLiveAudio(playAfterSync: true)
             } else {
                 loadAndSyncVideo(variant: variant)
@@ -223,6 +224,22 @@ final class AudioVideoSyncEngine: ObservableObject {
         videoPlayer.pause()
         isPlaying = false
         updateNowPlayingPlaybackState()
+    }
+
+    /// Stops playback and clears player state if the currently playing work is deleted.
+    func stopIfPlaying(workID: String) {
+        guard currentWork?.id == workID else { return }
+        pause()
+        stopAndClearVideo()
+        clearSleepTimer()
+        player.replaceCurrentItem(with: nil)
+        currentWork = nil
+        currentTrackIndex = 0
+        currentTime = 0
+        duration = 0
+        selectedVideoVariant = nil
+        isVideoModeEnabled = false
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
     /// Strictly plays next track in order (1 -> 2 -> 3...). If at end of work and whole-work shuffle is ON, jumps to next random work!
@@ -332,7 +349,7 @@ final class AudioVideoSyncEngine: ObservableObject {
             guard let targetVariant = selectedVideoVariant else { return }
             isVideoModeEnabled = true
 
-            if loadedVideoVariantID == targetVariant.id, videoPlayer.currentItem != nil {
+            if loadedVideoVariantID == targetVariant.id, videoPlayer.currentItem?.status == .readyToPlay {
                 snapVideoToLiveAudio(playAfterSync: isPlaying)
             } else {
                 loadAndSyncVideo(variant: targetVariant)
@@ -346,7 +363,7 @@ final class AudioVideoSyncEngine: ObservableObject {
         preferredVideoVariantKey = variant.variantKey
         isVideoModeEnabled = true
 
-        if loadedVideoVariantID == variant.id, videoPlayer.currentItem != nil {
+        if loadedVideoVariantID == variant.id, videoPlayer.currentItem?.status == .readyToPlay {
             snapVideoToLiveAudio(playAfterSync: isPlaying)
         } else {
             loadAndSyncVideo(variant: variant)
@@ -506,7 +523,7 @@ final class AudioVideoSyncEngine: ObservableObject {
         updateNowPlayingMetadata()
 
         if isVideoModeEnabled, !isAppInBackground, let variant = selectedVideoVariant {
-            if reloadVideoIfEnabled || loadedVideoVariantID != variant.id || videoPlayer.currentItem == nil {
+            if reloadVideoIfEnabled || loadedVideoVariantID != variant.id || videoPlayer.currentItem?.status != .readyToPlay {
                 loadAndSyncVideo(variant: variant)
             } else {
                 snapVideoToLiveAudio(playAfterSync: shouldPlay)
@@ -518,6 +535,8 @@ final class AudioVideoSyncEngine: ObservableObject {
 
     private func stopAndClearVideo() {
         videoLoadGeneration += 1
+        videoStatusObservation?.invalidate()
+        videoStatusObservation = nil
         isLoadingVideo = false
         isVideoSyncBusy = false
         loadedVideoVariantID = nil
@@ -528,6 +547,8 @@ final class AudioVideoSyncEngine: ObservableObject {
     private func loadAndSyncVideo(variant: VideoVariant) {
         videoLoadGeneration += 1
         let generation = videoLoadGeneration
+        videoStatusObservation?.invalidate()
+        videoStatusObservation = nil
         isLoadingVideo = true
         isVideoSyncBusy = true
         videoPlayer.pause()
@@ -538,28 +559,47 @@ final class AudioVideoSyncEngine: ObservableObject {
             guard let self else { return }
 
             let videoAsset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: true])
-            // Preload tracks so the video item is ready immediately and we can disable MP4's low-quality audio track
-            _ = try? await videoAsset.load(.tracks)
+            _ = try? await videoAsset.load(.duration)
 
             guard self.videoLoadGeneration == generation, self.isVideoModeEnabled else { return }
 
             let videoItem = AVPlayerItem(asset: videoAsset)
-            for itemTrack in videoItem.tracks {
-                if itemTrack.assetTrack?.mediaType == .audio {
-                    itemTrack.isEnabled = false
-                }
-            }
-
             self.videoPlayer.isMuted = true
             self.videoPlayer.volume = 0
             self.videoPlayer.replaceCurrentItem(with: videoItem)
             self.loadedVideoVariantID = variant.id
-            self.isLoadingVideo = false
 
-            if !self.isAppInBackground {
-                self.snapVideoToLiveAudio(playAfterSync: self.isPlaying, generation: generation)
-            } else {
-                self.isVideoSyncBusy = false
+            // Safely wait for AVPlayerItem.status == .readyToPlay before seeking/playing (prevents iOS NSException!)
+            self.videoStatusObservation = videoItem.observe(\.status, options: [.initial, .new]) { [weak self] item, _ in
+                Task { @MainActor in
+                    guard let self, self.videoLoadGeneration == generation else { return }
+                    switch item.status {
+                    case .readyToPlay:
+                        self.videoStatusObservation?.invalidate()
+                        self.videoStatusObservation = nil
+                        // Completely disable MP4's low-quality audio tracks once item tracks are ready
+                        for itemTrack in item.tracks {
+                            if itemTrack.assetTrack?.mediaType == .audio {
+                                itemTrack.isEnabled = false
+                            }
+                        }
+                        self.isLoadingVideo = false
+                        if self.isVideoModeEnabled && !self.isAppInBackground {
+                            self.snapVideoToLiveAudio(playAfterSync: self.isPlaying, generation: generation)
+                        } else {
+                            self.isVideoSyncBusy = false
+                        }
+                    case .failed:
+                        self.videoStatusObservation?.invalidate()
+                        self.videoStatusObservation = nil
+                        self.isLoadingVideo = false
+                        self.isVideoSyncBusy = false
+                    case .unknown:
+                        break
+                    @unknown default:
+                        break
+                    }
+                }
             }
         }
     }
@@ -577,9 +617,10 @@ final class AudioVideoSyncEngine: ObservableObject {
         return min(raw, 0.65)
     }
 
-    /// Awaits exact `.zero`-tolerance seek + H.264 decoder preroll, then locks `videoPlayer` onto the live audio host clock!
+    /// Crash-proof exact `.zero`-tolerance seek & play (never calls exception-prone preroll/setRate).
+    /// Smooth 120ms proportional rate-lock pulls any residual decode offset to < 20ms seamlessly.
     private func snapVideoToLiveAudio(playAfterSync: Bool, generation: Int? = nil) {
-        guard videoPlayer.currentItem != nil else {
+        guard let item = videoPlayer.currentItem, item.status == .readyToPlay else {
             isVideoSyncBusy = false
             return
         }
@@ -588,9 +629,8 @@ final class AudioVideoSyncEngine: ObservableObject {
         isVideoSyncBusy = true
         videoPlayer.pause()
 
-        // Account for slight seek+preroll lead when playing so video lands right on the mark
         let initialAudioSecs = currentAudioSeconds()
-        let initialTarget = expectedVideoSeconds(forAudioSeconds: initialAudioSecs) + (playAfterSync ? 0.08 : 0.0)
+        let initialTarget = expectedVideoSeconds(forAudioSeconds: initialAudioSecs) + (playAfterSync ? 0.06 : 0.0)
         let seekCM = CMTime(seconds: max(0, initialTarget), preferredTimescale: 600)
 
         videoPlayer.seek(to: seekCM, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
@@ -603,33 +643,14 @@ final class AudioVideoSyncEngine: ObservableObject {
                     return
                 }
 
-                guard playAfterSync && self.isPlaying else {
+                if playAfterSync && self.isPlaying {
+                    self.videoPlayer.isMuted = true
+                    self.videoPlayer.volume = 0
+                    self.videoPlayer.rate = 1.0
+                } else {
                     self.videoPlayer.pause()
-                    self.isVideoSyncBusy = false
-                    return
                 }
-
-                self.videoPlayer.preroll(atRate: 1.0) { [weak self] _ in
-                    Task { @MainActor in
-                        guard let self,
-                              self.videoLoadGeneration == targetGen,
-                              self.isVideoModeEnabled,
-                              self.isPlaying,
-                              !self.isAppInBackground else {
-                            self?.isVideoSyncBusy = false
-                            return
-                        }
-
-                        // Sample fresh live audio position at the exact host clock instant right after preroll!
-                        let liveAudioSecs = self.currentAudioSeconds()
-                        let liveVideoSecs = self.expectedVideoSeconds(forAudioSeconds: liveAudioSecs)
-                        let liveVideoCM = CMTime(seconds: liveVideoSecs, preferredTimescale: 600)
-                        let hostNow = CMClockGetTime(CMClockGetHostTimeClock())
-
-                        self.videoPlayer.setRate(1.0, time: liveVideoCM, atHostTime: hostNow)
-                        self.isVideoSyncBusy = false
-                    }
-                }
+                self.isVideoSyncBusy = false
             }
         }
     }
@@ -759,7 +780,7 @@ final class AudioVideoSyncEngine: ObservableObject {
                 guard let self else { return }
                 self.isAppInBackground = false
                 if self.isVideoModeEnabled, let variant = self.selectedVideoVariant {
-                    if self.loadedVideoVariantID == variant.id, self.videoPlayer.currentItem != nil {
+                    if self.loadedVideoVariantID == variant.id, self.videoPlayer.currentItem?.status == .readyToPlay {
                         self.snapVideoToLiveAudio(playAfterSync: self.isPlaying)
                     } else {
                         self.loadAndSyncVideo(variant: variant)

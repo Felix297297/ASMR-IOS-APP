@@ -9,6 +9,8 @@ struct WorksGridView: View {
     let onSelectWork: (WorkItem) -> Void
     let onAddFolderTap: () -> Void
 
+    @State private var workPendingDeletion: WorkItem?
+
     private let columns: [GridItem] = [
         GridItem(.flexible(), spacing: 14),
         GridItem(.flexible(), spacing: 14)
@@ -63,6 +65,19 @@ struct WorksGridView: View {
                             .onTapGesture {
                                 onSelectWork(work)
                             }
+                            .contextMenu {
+                                Button {
+                                    engine.play(work: work, startingAt: 0)
+                                } label: {
+                                    Label("立即播放", systemImage: "play.fill")
+                                }
+
+                                Button(role: .destructive) {
+                                    workPendingDeletion = work
+                                } label: {
+                                    Label("刪除作品", systemImage: "trash")
+                                }
+                            }
                         }
                     }
                     .padding(.horizontal, 16)
@@ -71,6 +86,32 @@ struct WorksGridView: View {
             }
             .refreshable {
                 await library.rescanLibrary()
+            }
+            .confirmationDialog(
+                "確定要刪除此作品？",
+                isPresented: Binding(
+                    get: { workPendingDeletion != nil },
+                    set: { if !$0 { workPendingDeletion = nil } }
+                ),
+                titleVisibility: .visible
+            ) {
+                if let target = workPendingDeletion {
+                    Button("僅從 App 移除（保留檔案）", role: .destructive) {
+                        engine.stopIfPlaying(workID: target.id)
+                        library.removeWorkFromLibrary(target)
+                        workPendingDeletion = nil
+                    }
+                    Button("永久刪除整個作品資料夾", role: .destructive) {
+                        engine.stopIfPlaying(workID: target.id)
+                        library.deleteWorkPermanently(target)
+                        workPendingDeletion = nil
+                    }
+                }
+                Button("取消", role: .cancel) {
+                    workPendingDeletion = nil
+                }
+            } message: {
+                Text("「\(workPendingDeletion?.title ?? "")」")
             }
         }
     }

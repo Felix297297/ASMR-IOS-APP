@@ -92,7 +92,15 @@ struct CircleDetailView: View {
     let circle: CircleGroup
     let onSelectWork: (WorkItem) -> Void
 
+    @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var engine: AudioVideoSyncEngine
+    @State private var workPendingDeletion: WorkItem?
+
+    private var liveCircleWorks: [WorkItem] {
+        library.works
+            .filter { $0.circleName == circle.name }
+            .sorted { $0.dateAdded > $1.dateAdded }
+    }
 
     private let columns: [GridItem] = [
         GridItem(.flexible(), spacing: 14),
@@ -101,17 +109,18 @@ struct CircleDetailView: View {
 
     var body: some View {
         ScrollView {
+            let currentWorks = liveCircleWorks
             VStack(alignment: .leading, spacing: 16) {
                 HStack {
-                    Text("共 \(circle.works.count) 部作品")
+                    Text("共 \(currentWorks.count) 部作品")
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
                     Spacer()
 
-                    if circle.works.count > 1 {
+                    if currentWorks.count > 1 {
                         Button {
-                            engine.playRandomWork(from: circle.works)
+                            engine.playRandomWork(from: currentWorks)
                         } label: {
                             HStack(spacing: 6) {
                                 Image(systemName: "shuffle")
@@ -131,7 +140,7 @@ struct CircleDetailView: View {
                 .padding(.top, 8)
 
                 LazyVGrid(columns: columns, spacing: 20) {
-                    ForEach(circle.works) { work in
+                    ForEach(currentWorks) { work in
                         WorkCardView(
                             work: work,
                             isCurrentlyPlaying: engine.currentWork?.id == work.id
@@ -139,6 +148,19 @@ struct CircleDetailView: View {
                         .contentShape(Rectangle())
                         .onTapGesture {
                             onSelectWork(work)
+                        }
+                        .contextMenu {
+                            Button {
+                                engine.play(work: work, startingAt: 0)
+                            } label: {
+                                Label("立即播放", systemImage: "play.fill")
+                            }
+
+                            Button(role: .destructive) {
+                                workPendingDeletion = work
+                            } label: {
+                                Label("刪除作品", systemImage: "trash")
+                            }
                         }
                     }
                 }
@@ -149,5 +171,31 @@ struct CircleDetailView: View {
         .background(InteractivePopGestureEnabler())
         .navigationTitle(circle.name)
         .navigationBarTitleDisplayMode(.large)
+        .confirmationDialog(
+            "確定要刪除此作品？",
+            isPresented: Binding(
+                get: { workPendingDeletion != nil },
+                set: { if !$0 { workPendingDeletion = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            if let target = workPendingDeletion {
+                Button("僅從 App 移除（保留檔案）", role: .destructive) {
+                    engine.stopIfPlaying(workID: target.id)
+                    library.removeWorkFromLibrary(target)
+                    workPendingDeletion = nil
+                }
+                Button("永久刪除整個作品資料夾", role: .destructive) {
+                    engine.stopIfPlaying(workID: target.id)
+                    library.deleteWorkPermanently(target)
+                    workPendingDeletion = nil
+                }
+            }
+            Button("取消", role: .cancel) {
+                workPendingDeletion = nil
+            }
+        } message: {
+            Text("「\(workPendingDeletion?.title ?? "")」")
+        }
     }
 }
