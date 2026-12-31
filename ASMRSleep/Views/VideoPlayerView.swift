@@ -26,6 +26,7 @@ struct SyncedVideoLayerView: UIViewRepresentable {
         } else {
             if uiView.playerLayer.player !== player {
                 uiView.playerLayer.player = player
+                uiView.playerLayer.setNeedsDisplay()
             }
         }
     }

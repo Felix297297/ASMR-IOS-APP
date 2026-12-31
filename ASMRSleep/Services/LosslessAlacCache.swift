@@ -2,15 +2,15 @@ import Foundation
 import AVFoundation
 import CryptoKit
 
-/// Converts `.flac` files on demand into bit-for-bit identical Apple Lossless (`ALAC` `.m4a`) files in `Caches/`.
-/// Why: Apple's iOS `AVPlayer` uses approximate VBR byte-offset estimation when seeking raw `.flac` files,
-/// causing audio/video desync after dragging the scrubber. Wrapping the exact lossless PCM into Apple's native
-/// `.m4a` (ALAC) container builds a complete sample-exact `moov` seek table (`stsz`/`stco`), making seeking and
-/// `AVMutableComposition` video muxing 100% sample-accurate (0ms drift) while keeping full lossless quality!
+/// Non-blocking, single-task, immediately-cancellable background cache that wraps `.flac` files
+/// into bit-for-bit identical Apple Lossless (`ALAC` `.m4a`) with a complete sample-exact `moov` seek table.
+/// - NEVER blocks track startup or Next Track (`>|`)!
+/// - Only converts ONE active `.flac` track at a time and cancels immediately if the user skips tracks.
 actor LosslessAlacCache {
     static let shared = LosslessAlacCache()
 
-    private var inFlightTasks: [String: Task<URL, Error>] = [:]
+    private var activeBackgroundKey: String?
+    private var activeBackgroundTask: Task<Void, Never>?
     private let maxCacheBytes: Int64 = 1_500_000_000 // 1.5 GB automatic LRU cap
 
     private var cacheDirectory: URL {
@@ -22,49 +22,62 @@ actor LosslessAlacCache {
         return dir
     }
 
-    /// Returns a sample-accurate seekable URL for playback/muxing.
-    /// - Non-FLAC files (`.mp3`, `.wav`, `.m4a`, `.aac`) are returned immediately untouched.
-    /// - `.flac` files are converted once (losslessly) to cached `.m4a` (ALAC) and reused instantly thereafter.
-    func playableURL(for sourceURL: URL) async -> URL {
+    /// Instant non-blocking lookup: returns the cached lossless ALAC `.m4a` URL if already built, else `nil`.
+    func cachedURLIfReady(for sourceURL: URL) -> URL? {
+        guard sourceURL.pathExtension.lowercased() == "flac" else { return nil }
+        let key = cacheKey(for: sourceURL)
+        let cachedURL = cacheDirectory.appendingPathComponent("\(key).m4a")
+        guard FileManager.default.fileExists(atPath: cachedURL.path) else { return nil }
+        try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: cachedURL.path)
+        return cachedURL
+    }
+
+    /// Cancels any previous background conversion and builds a seek-indexed lossless ALAC `.m4a`
+    /// strictly for the SINGLE active `.flac` track without ever blocking playback.
+    func prepareSingleTrackInBackground(for sourceURL: URL) {
         guard sourceURL.pathExtension.lowercased() == "flac" else {
-            return sourceURL
+            cancelActiveConversion()
+            return
         }
 
         let key = cacheKey(for: sourceURL)
         let cachedURL = cacheDirectory.appendingPathComponent("\(key).m4a")
-
         if FileManager.default.fileExists(atPath: cachedURL.path) {
-            // Touch modification date for LRU tracking
-            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: cachedURL.path)
-            return cachedURL
+            return
         }
 
-        if let existingTask = inFlightTasks[key] {
-            return (try? await existingTask.value) ?? sourceURL
+        if activeBackgroundKey == key, activeBackgroundTask != nil {
+            return
         }
 
-        let task = Task.detached(priority: .userInitiated) { [cacheDir = cacheDirectory] () throws -> URL in
-            try Self.convertFlacToAlac(inputURL: sourceURL, outputURL: cachedURL, cacheDir: cacheDir)
-            return cachedURL
-        }
-        inFlightTasks[key] = task
+        // Cancel any previous track's conversion immediately so rapid Next/Prev taps never pile up!
+        activeBackgroundTask?.cancel()
+        activeBackgroundKey = key
 
-        let result: URL
-        do {
-            result = try await task.value
-            evictIfNeeded(excluding: cachedURL)
-        } catch {
-            result = sourceURL
+        let cacheDir = cacheDirectory
+        activeBackgroundTask = Task.detached(priority: .utility) { [weak self] in
+            do {
+                try Self.convertFlacToAlac(inputURL: sourceURL, outputURL: cachedURL, cacheDir: cacheDir)
+                await self?.finishBackgroundTask(key: key, protectedURL: cachedURL)
+            } catch {
+                await self?.finishBackgroundTask(key: key, protectedURL: nil)
+            }
         }
-        inFlightTasks.removeValue(forKey: key)
-        return result
     }
 
-    /// Warms the ALAC cache for a FLAC URL in the background without blocking playback.
-    func prewarmIfFlac(url: URL) {
-        guard url.pathExtension.lowercased() == "flac" else { return }
-        Task(priority: .utility) {
-            _ = await self.playableURL(for: url)
+    func cancelActiveConversion() {
+        activeBackgroundTask?.cancel()
+        activeBackgroundTask = nil
+        activeBackgroundKey = nil
+    }
+
+    private func finishBackgroundTask(key: String, protectedURL: URL?) {
+        if activeBackgroundKey == key {
+            activeBackgroundTask = nil
+            activeBackgroundKey = nil
+        }
+        if let protectedURL {
+            evictIfNeeded(excluding: protectedURL)
         }
     }
 
@@ -77,11 +90,15 @@ actor LosslessAlacCache {
     }
 
     private static func convertFlacToAlac(inputURL: URL, outputURL: URL, cacheDir: URL) throws {
+        try Task.checkCancellation()
+
         let inputFile = try AVAudioFile(forReading: inputURL)
+        let totalLength = inputFile.length
+        guard totalLength > 0 else { return }
+
         let processingFormat = inputFile.processingFormat
         let fileFormat = inputFile.fileFormat
 
-        // Detect original FLAC bit depth (16-bit or 24-bit Hi-Res)
         let settingsBits = fileFormat.settings[AVLinearPCMBitDepthKey] as? Int ?? 0
         let descBits = Int(fileFormat.streamDescription.pointee.mBitsPerChannel)
         let detectedBits = max(settingsBits, descBits)
@@ -107,14 +124,25 @@ actor LosslessAlacCache {
                 interleaved: processingFormat.isInterleaved
             )
 
-            let chunkFrames: AVAudioFrameCount = 65536
+            let chunkFrames: AVAudioFrameCount = 32768
             guard let buffer = AVAudioPCMBuffer(pcmFormat: processingFormat, frameCapacity: chunkFrames) else {
                 throw NSError(domain: "ASMRSleep.ALAC", code: 1)
             }
 
-            while inputFile.framePosition < inputFile.length {
-                buffer.frameLength = chunkFrames
-                try inputFile.read(into: buffer)
+            var lastPosition: AVAudioFramePosition = -1
+            while inputFile.framePosition < totalLength {
+                try Task.checkCancellation()
+                let currentPos = inputFile.framePosition
+                // Guard against CoreAudio EOF stall where framePosition stops advancing
+                if currentPos == lastPosition { break }
+                lastPosition = currentPos
+
+                let remaining = totalLength - currentPos
+                guard remaining > 0 else { break }
+                let framesToRead = AVAudioFrameCount(min(Int64(chunkFrames), remaining))
+
+                buffer.frameLength = 0
+                try inputFile.read(into: buffer, frameCount: framesToRead)
                 if buffer.frameLength == 0 {
                     break
                 }
@@ -122,7 +150,8 @@ actor LosslessAlacCache {
             }
         }
 
-        // Atomic move into place so incomplete files never enter cache
+        try Task.checkCancellation()
+
         if FileManager.default.fileExists(atPath: outputURL.path) {
             try? FileManager.default.removeItem(at: outputURL)
         }
@@ -157,7 +186,6 @@ actor LosslessAlacCache {
 
         guard totalBytes > maxCacheBytes else { return }
 
-        // Remove oldest cached files first until comfortably under cap
         let sorted = entries.sorted { $0.modDate < $1.modDate }
         let targetBytes = Int64(Double(maxCacheBytes) * 0.75)
         for entry in sorted where totalBytes > targetBytes {

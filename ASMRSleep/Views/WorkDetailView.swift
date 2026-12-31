@@ -266,25 +266,25 @@ struct WorkDetailView: View {
                 Spacer()
 
                 Menu {
-                    Section("標籤與配音員") {
-                        Button {
-                            showTagEditor = true
-                        } label: {
-                            Label("編輯標籤", systemImage: "tag")
-                        }
-                        Button {
-                            showVoiceActorEditor = true
-                        } label: {
-                            Label("編輯配音員", systemImage: "mic")
-                        }
-                        Button {
-                            showPlaylistPicker = true
-                        } label: {
-                            Label("加入播放列表", systemImage: "text.badge.plus")
-                        }
+                    Button {
+                        showTagEditor = true
+                    } label: {
+                        Label("編輯標籤", systemImage: "tag")
                     }
 
-                    Section("作品封面") {
+                    Button {
+                        showVoiceActorEditor = true
+                    } label: {
+                        Label("編輯配音員", systemImage: "mic")
+                    }
+
+                    Button {
+                        showPlaylistPicker = true
+                    } label: {
+                        Label("加入播放列表", systemImage: "text.badge.plus")
+                    }
+
+                    Menu {
                         Button {
                             showPhotoLibraryPicker = true
                         } label: {
@@ -306,31 +306,16 @@ struct WorkDetailView: View {
                                 Label("恢復預設封面", systemImage: "arrow.uturn.backward")
                             }
                         }
+                    } label: {
+                        Label("作品封面", systemImage: "photo")
                     }
 
-                    Section("預設音質 / 音軌來源") {
-                        ForEach(work.availableAudioSources) { source in
-                            Button {
-                                engine.preferredAudioSource = source
-                                if engine.currentWork?.id == work.id {
-                                    engine.selectAudioSource(source)
-                                }
-                            } label: {
-                                if engine.preferredAudioSource == source {
-                                    Label(source.displayName, systemImage: "checkmark")
-                                } else {
-                                    Text(source.displayName)
-                                }
-                            }
-                        }
-                    }
+                    Divider()
 
-                    Section {
-                        Button(role: .destructive) {
-                            showDeleteConfirmDialog = true
-                        } label: {
-                            Label("刪除作品", systemImage: "trash")
-                        }
+                    Button(role: .destructive) {
+                        showDeleteConfirmDialog = true
+                    } label: {
+                        Label("刪除作品", systemImage: "trash")
                     }
                 } label: {
                     Image(systemName: "ellipsis")
