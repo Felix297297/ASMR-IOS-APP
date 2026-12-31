@@ -1,12 +1,14 @@
 import SwiftUI
 import UIKit
 
-/// Image 3-inspired Full-Screen Now Playing sheet customized for ASMR sleep playback:
-/// - Center switches between 4:3 Cover Art and Muted Subtitle Video (synced with FLAC/MP3/SEcut)
-/// - Tap video -> shows bottom-right Fullscreen Expand button; rotating phone horizontally also enters fullscreen
-/// - Bottom-Left: Video toggle (tap) / Video variant picker (long-press, like Image 4)
+/// Full-Screen Now Playing sheet customized for ASMR sleep playback:
+/// - Transport Controls matching Image 1: |<  ↺5  ▶/⏸  ↻5  >| (5-second rewind & 5-second fast-forward!)
+/// - Center switches between 4:3 Cover Art, Muted Subtitle Video (.mp4), and Live Synced Subtitles / 台本 (.vtt/.lrc/.srt/.txt)
+/// - Bottom-Left: Video toggle (if work has video) OR Subtitle/台本 toggle (if work has subtitles/scripts); long-press to pick version
 /// - Bottom-Center: AirPlay / Audio Route Picker
-/// - Bottom-Right: Audio Quality / Source Switcher (FLAC / MP3 / SEcut)
+/// - Bottom-Right:
+///   - On works with NO video & WITH subtitles/台本 (or when viewing subtitles): switches Subtitles / 台本 (主資料夾 .vtt <-> 台本資料夾), with Audio Quality (無損/noSE) inside the menu too!
+///   - Otherwise: Audio Quality / Source Switcher (無損 / MP3 / noSE)
 struct FullPlayerView: View {
     @EnvironmentObject private var engine: AudioVideoSyncEngine
     @EnvironmentObject private var library: LibraryStore
@@ -19,9 +21,18 @@ struct FullPlayerView: View {
     @State private var isFullscreenVideoPresented: Bool = false
     @State private var enteredFullscreenByRotation: Bool = false
     @State private var showVideoVariantSheet: Bool = false
+    @State private var showSubtitlePickerSheet: Bool = false
 
     @State private var dragSeekValue: Double = 0
     @State private var isDraggingSlider: Bool = false
+
+    /// Whether the bottom-right button should act as the Subtitle/台本 switcher (Image 4/5 no-video works or while viewing subtitles)
+    private var shouldBottomRightSwitchSubtitles: Bool {
+        if engine.isSubtitleModeEnabled {
+            return true
+        }
+        return !engine.hasCurrentTrackOrWorkVideo && engine.hasCurrentTrackOrWorkSubtitles
+    }
 
     var body: some View {
         ZStack {
@@ -65,13 +76,13 @@ struct FullPlayerView: View {
                     .fill(.white.opacity(0.35))
                     .frame(width: 40, height: 5)
                     .padding(.top, 12)
-                    .padding(.bottom, 16)
+                    .padding(.bottom, 14)
 
-                // Center Media Area: Cover Art OR Synchronized Subtitle Video
+                // Center Media Area: Cover Art OR Synchronized Subtitle Video OR Live Synced Subtitles / 台本
                 centerMediaView
                     .padding(.horizontal, 24)
 
-                Spacer(minLength: 16)
+                Spacer(minLength: 14)
 
                 // Track Info + Sleep Timer + More Menu
                 trackInfoRow
@@ -80,25 +91,22 @@ struct FullPlayerView: View {
                 // Progress Scrubber (0:01 ... -4:11)
                 progressScrubber
                     .padding(.horizontal, 28)
-                    .padding(.top, 18)
+                    .padding(.top, 16)
 
-                // Main Transport Controls (<<  |>  >>)
+                // Main 5-Button Transport Controls matching Image 1 (|<  ↺5  ▶/⏸  ↻5  >|)
                 transportControls
-                    .padding(.top, 22)
+                    .padding(.top, 20)
 
                 // System Volume Slider
                 SystemVolumeSlider()
                     .padding(.horizontal, 28)
-                    .padding(.top, 24)
+                    .padding(.top, 22)
 
-                // Custom Bottom 3-Button Row:
-                // Left: Video Toggle (tap) / Variant Picker (long-press)
-                // Center: AirPlay
-                // Right: MP3 / FLAC / SEcut selector
+                // Bottom 3-Button Row
                 bottomControlsRow
-                    .padding(.horizontal, 36)
-                    .padding(.top, 20)
-                    .padding(.bottom, 28)
+                    .padding(.horizontal, 32)
+                    .padding(.top, 18)
+                    .padding(.bottom, 26)
             }
         }
         .preferredColorScheme(.dark)
@@ -131,9 +139,12 @@ struct FullPlayerView: View {
         .sheet(isPresented: $showVideoVariantSheet) {
             videoVariantPickerSheet
         }
+        .sheet(isPresented: $showSubtitlePickerSheet) {
+            subtitlePickerSheet
+        }
     }
 
-    // MARK: - Center Media View (Cover Art vs Subtitle Video)
+    // MARK: - Center Media View (Cover Art vs Subtitle Video vs Live Synced Subtitles / 台本)
 
     private var centerMediaView: some View {
         ZStack {
@@ -158,7 +169,6 @@ struct FullPlayerView: View {
                         }
                     }
 
-                    // Active variant badge (top-left when overlay visible)
                     if showVideoExpandOverlay, let variant = engine.selectedVideoVariant {
                         VStack {
                             HStack {
@@ -178,7 +188,6 @@ struct FullPlayerView: View {
                         .transition(.opacity)
                     }
 
-                    // Bottom-right Fullscreen Expand button (revealed when tapping the video!)
                     if showVideoExpandOverlay {
                         Button {
                             overlayHideTask?.cancel()
@@ -206,8 +215,10 @@ struct FullPlayerView: View {
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
                     }
                 }
+            } else if engine.isSubtitleModeEnabled {
+                liveSubtitleReaderView
             } else {
-                // 4:3 (560x420) DLsite Cover Art with subtle Apple Music play/pause scale
+                // 4:3 (560x420) DLsite Cover Art
                 CoverImageView(
                     url: engine.currentWork?.coverImageURL,
                     cornerRadius: 16,
@@ -220,7 +231,98 @@ struct FullPlayerView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .frame(height: 270)
+        .frame(height: engine.isSubtitleModeEnabled ? 310 : 270)
+    }
+
+    /// Apple Music Lyrics-inspired live auto-scrolling `.vtt`/`.srt`/`.lrc` viewer & `.txt` 台本 reader!
+    private var liveSubtitleReaderView: some View {
+        VStack(spacing: 8) {
+            // Subtle header showing active subtitle / script source
+            if let sub = engine.selectedSubtitle {
+                HStack(spacing: 6) {
+                    Text(sub.sourceLabel)
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(.white.opacity(0.16), in: Capsule())
+
+                    Text(sub.displayLabel)
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.75))
+                        .lineLimit(1)
+
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+            }
+
+            if !engine.subtitleCues.isEmpty {
+                ScrollViewReader { proxy in
+                    ScrollView(showsIndicators: false) {
+                        LazyVStack(alignment: .leading, spacing: 14) {
+                            Spacer().frame(height: 18)
+
+                            ForEach(engine.subtitleCues) { cue in
+                                let isActive = (engine.activeCueID == cue.id)
+                                Button {
+                                    engine.seekToSubtitleCue(cue)
+                                } label: {
+                                    Text(cue.text)
+                                        .font(isActive ? .title3.weight(.bold) : .body.weight(.medium))
+                                        .foregroundStyle(isActive ? Color.white : Color.white.opacity(0.42))
+                                        .multilineTextAlignment(.leading)
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                        .scaleEffect(isActive ? 1.0 : 0.96, anchor: .leading)
+                                        .animation(.easeInOut(duration: 0.22), value: isActive)
+                                }
+                                .buttonStyle(.plain)
+                                .id(cue.id)
+                            }
+
+                            Spacer().frame(height: 60)
+                        }
+                        .padding(.horizontal, 14)
+                    }
+                    .onChange(of: engine.activeCueID) { newID in
+                        guard let newID else { return }
+                        withAnimation(.easeInOut(duration: 0.32)) {
+                            proxy.scrollTo(newID, anchor: .center)
+                        }
+                    }
+                    .onAppear {
+                        if let currentID = engine.activeCueID {
+                            proxy.scrollTo(currentID, anchor: .center)
+                        }
+                    }
+                }
+            } else if let text = engine.plainScriptText {
+                ScrollView {
+                    Text(text)
+                        .font(.body)
+                        .foregroundStyle(.white.opacity(0.92))
+                        .lineSpacing(6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                }
+            } else {
+                Spacer()
+                ProgressView()
+                    .tint(.white)
+                Spacer()
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(.black.opacity(0.28))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .strokeBorder(.white.opacity(0.14), lineWidth: 0.75)
+                )
+        )
     }
 
     // MARK: - Track Info Row
@@ -295,7 +397,31 @@ struct FullPlayerView: View {
                     Button {
                         showVideoVariantSheet = true
                     } label: {
-                        Label("選擇字幕影片版本", systemImage: "film.stack")
+                        Label("字幕影片與同步設定", systemImage: "film.stack")
+                    }
+                }
+
+                if engine.hasCurrentTrackOrWorkSubtitles {
+                    Button {
+                        showSubtitlePickerSheet = true
+                    } label: {
+                        Label("選擇字幕 / 台本", systemImage: "captions.bubble")
+                    }
+                }
+
+                if let sources = engine.currentTrack?.availableAudioSources, sources.count > 1 {
+                    Section("音質 / 音軌來源") {
+                        ForEach(sources) { source in
+                            Button {
+                                engine.selectAudioSource(source)
+                            } label: {
+                                if engine.activeAudioSource == source {
+                                    Label(source.displayName, systemImage: "checkmark")
+                                } else {
+                                    Text(source.displayName)
+                                }
+                            }
+                        }
                     }
                 }
             } label: {
@@ -390,7 +516,7 @@ struct FullPlayerView: View {
                 Text(TimeFormatterHelper.format(displayTime))
                 Spacer()
                 if engine.isLoadingMedia {
-                    Text("同步載入中…")
+                    Text("載入中…")
                 } else {
                     Text(TimeFormatterHelper.formatRemaining(current: displayTime, total: engine.duration))
                 }
@@ -400,48 +526,73 @@ struct FullPlayerView: View {
         }
     }
 
-    // MARK: - Transport Controls
+    // MARK: - 5-Button Transport Controls (Image 1 Layout with 5s Rewind & 5s Fast-Forward!)
 
     private var transportControls: some View {
-        HStack(spacing: 52) {
+        HStack(spacing: 26) {
+            // Previous Track (`|<`)
             Button {
                 engine.previousTrack()
             } label: {
-                Image(systemName: "backward.fill")
-                    .font(.system(size: 32))
+                Image(systemName: "backward.end.fill")
+                    .font(.system(size: 24, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 52, height: 52)
+                    .frame(width: 44, height: 48)
             }
             .buttonStyle(.plain)
 
+            // Rewind 5s (`↺5`)
+            Button {
+                engine.skipBackward(seconds: 5)
+            } label: {
+                Image(systemName: "gobackward.5")
+                    .font(.system(size: 29, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 48, height: 48)
+            }
+            .buttonStyle(.plain)
+
+            // Play / Pause (`▶` / `⏸`)
             Button {
                 engine.togglePlayPause()
             } label: {
                 Image(systemName: engine.isPlaying ? "pause.fill" : "play.fill")
                     .font(.system(size: 46))
                     .foregroundStyle(.white)
-                    .frame(width: 68, height: 68)
+                    .frame(width: 64, height: 64)
             }
             .buttonStyle(.plain)
 
+            // Fast-Forward 5s (`↻5`)
+            Button {
+                engine.skipForward(seconds: 5)
+            } label: {
+                Image(systemName: "goforward.5")
+                    .font(.system(size: 29, weight: .medium))
+                    .foregroundStyle(.white)
+                    .frame(width: 48, height: 48)
+            }
+            .buttonStyle(.plain)
+
+            // Next Track (`>|`)
             Button {
                 engine.nextTrack(userInitiated: true)
             } label: {
-                Image(systemName: "forward.fill")
-                    .font(.system(size: 32))
+                Image(systemName: "forward.end.fill")
+                    .font(.system(size: 24, weight: .semibold))
                     .foregroundStyle(.white)
-                    .frame(width: 52, height: 52)
+                    .frame(width: 44, height: 48)
             }
             .buttonStyle(.plain)
         }
     }
 
-    // MARK: - Custom Bottom 3-Button Row
+    // MARK: - Bottom 3-Button Row
 
     private var bottomControlsRow: some View {
         HStack {
-            // 1. Bottom-Left: Video Toggle (Tap) + Video Variant Selector (Long-Press!)
-            videoToggleButton
+            // 1. Bottom-Left: Video toggle (if video exists) OR Subtitle/台本 toggle (if subtitles exist)
+            leftMediaToggleButton
 
             Spacer()
 
@@ -451,52 +602,168 @@ struct FullPlayerView: View {
 
             Spacer()
 
-            // 3. Bottom-Right: Audio Quality / Source Switcher (MP3 / FLAC / SEcut)
-            audioSourceMenuButton
+            // 3. Bottom-Right: Subtitle/台本 Switcher (on no-video subtitle works / when viewing subtitles)
+            //    OR Audio Quality Switcher (FLAC / MP3 / noSE)
+            if shouldBottomRightSwitchSubtitles {
+                subtitleSwitcherMenuButton
+            } else {
+                audioSourceMenuButton
+            }
         }
     }
 
-    private var videoToggleButton: some View {
-        let enabled = engine.hasCurrentTrackOrWorkVideo
-        let active = engine.isVideoModeEnabled
-        let variantCount = (engine.currentTrack?.videoVariants.count ?? 0)
+    private var leftMediaToggleButton: some View {
+        let hasVideo = engine.hasCurrentTrackOrWorkVideo
+        let hasSub = engine.hasCurrentTrackOrWorkSubtitles
+        let isEnabled = hasVideo || hasSub
+        let isActive = engine.isVideoModeEnabled || engine.isSubtitleModeEnabled
+        let iconName: String = {
+            if hasVideo {
+                return engine.isVideoModeEnabled ? "play.rectangle.fill" : "play.rectangle"
+            } else {
+                return engine.isSubtitleModeEnabled ? "captions.bubble.fill" : "captions.bubble"
+            }
+        }()
+        let hasMultiple = (engine.currentTrack?.videoVariants.count ?? 0) > 1
+            || (engine.currentWork?.allVideos.count ?? 0) > 1
+            || (engine.currentTrack?.subtitles.count ?? 0) > 1
+            || (engine.currentWork?.allSubtitles.count ?? 0) > 1
 
         return ZStack(alignment: .topTrailing) {
-            VStack(spacing: 3) {
-                Image(systemName: active ? "play.rectangle.fill" : "play.rectangle")
-                    .font(.system(size: 21, weight: .medium))
-                    .foregroundStyle(
-                        !enabled
-                        ? Color.white.opacity(0.28)
-                        : (active ? Color.black : Color.white.opacity(0.85))
-                    )
-                    .frame(width: 44, height: 36)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(active ? Color.white : Color.clear)
-                    )
-            }
+            Image(systemName: iconName)
+                .font(.system(size: 21, weight: .medium))
+                .foregroundStyle(
+                    !isEnabled
+                    ? Color.white.opacity(0.28)
+                    : (isActive ? Color.black : Color.white.opacity(0.85))
+                )
+                .frame(width: 44, height: 36)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(isActive ? Color.white : Color.clear)
+                )
 
-            // Tiny dot badge indicating multiple video versions are available via long-press
-            if enabled && (variantCount > 1 || (engine.currentWork?.allVideos.count ?? 0) > 1) {
+            if isEnabled && hasMultiple {
                 Circle()
-                    .fill(active ? Color.accentColor : Color.white.opacity(0.75))
+                    .fill(isActive ? Color.accentColor : Color.white.opacity(0.75))
                     .frame(width: 6, height: 6)
                     .offset(x: -2, y: 2)
             }
         }
         .contentShape(Rectangle())
         .onTapGesture {
-            guard enabled else { return }
-            engine.toggleVideoMode()
+            guard isEnabled else { return }
+            if hasVideo {
+                engine.toggleVideoMode()
+            } else if hasSub {
+                engine.toggleSubtitleMode()
+            }
         }
         .onLongPressGesture(minimumDuration: 0.35) {
-            guard enabled else { return }
+            guard isEnabled else { return }
             let haptic = UIImpactFeedbackGenerator(style: .medium)
             haptic.impactOccurred()
-            showVideoVariantSheet = true
+            if hasVideo {
+                showVideoVariantSheet = true
+            } else if hasSub {
+                showSubtitlePickerSheet = true
+            }
         }
-        .accessibilityLabel("播放字幕影片（按住選擇影片版本）")
+    }
+
+    /// Bottom-right button converted into Subtitle/台本 switcher when viewing subtitles or on Image 4/5 no-video works!
+    private var subtitleSwitcherMenuButton: some View {
+        let trackSubs = engine.currentTrack?.subtitles ?? []
+        let trackSubIDs = Set(trackSubs.map(\.id))
+        let otherWorkSubs = (engine.currentWork?.allSubtitles ?? []).filter { !trackSubIDs.contains($0.id) }
+        let availableAudio = engine.currentTrack?.availableAudioSources ?? []
+
+        return Menu {
+            if !trackSubs.isEmpty {
+                Section("此音軌字幕 / 台本") {
+                    ForEach(trackSubs) { sub in
+                        Button {
+                            engine.selectSubtitle(sub)
+                        } label: {
+                            let label = "[\(sub.sourceLabel)] \(sub.displayLabel)"
+                            if engine.isSubtitleModeEnabled && engine.selectedSubtitle?.id == sub.id {
+                                Label(label, systemImage: "checkmark")
+                            } else {
+                                Text(label)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !otherWorkSubs.isEmpty {
+                Section("本作品其他台本 / 字幕") {
+                    ForEach(otherWorkSubs) { sub in
+                        Button {
+                            engine.selectSubtitle(sub)
+                        } label: {
+                            let label = "[\(sub.sourceLabel)] \(sub.displayLabel)"
+                            if engine.isSubtitleModeEnabled && engine.selectedSubtitle?.id == sub.id {
+                                Label(label, systemImage: "checkmark")
+                            } else {
+                                Text(label)
+                            }
+                        }
+                    }
+                }
+            }
+
+            if engine.isSubtitleModeEnabled {
+                Section {
+                    Button {
+                        engine.toggleSubtitleMode()
+                    } label: {
+                        Label("切回封面顯示", systemImage: "photo")
+                    }
+                }
+            }
+
+            if availableAudio.count > 1 {
+                Section("切換音質 / noSE") {
+                    ForEach(availableAudio) { source in
+                        Button {
+                            engine.selectAudioSource(source)
+                        } label: {
+                            if engine.activeAudioSource == source {
+                                Label(source.displayName, systemImage: "checkmark")
+                            } else {
+                                Text(source.displayName)
+                            }
+                        }
+                    }
+                }
+            }
+        } label: {
+            HStack(spacing: 5) {
+                if engine.isSwitchingAudioFormat {
+                    ProgressView()
+                        .scaleEffect(0.65)
+                        .tint(.white)
+                } else {
+                    Image(systemName: "captions.bubble.fill")
+                        .font(.system(size: 11, weight: .bold))
+                }
+                Text(engine.selectedSubtitle?.sourceLabel ?? "字幕")
+                    .font(.caption.weight(.bold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(engine.isSubtitleModeEnabled ? .black : .white)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 7)
+            .background(
+                Capsule()
+                    .fill(engine.isSubtitleModeEnabled ? Color.white : Color.white.opacity(0.16))
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(.white.opacity(0.28), lineWidth: 0.75)
+                    )
+            )
+        }
     }
 
     private var audioSourceMenuButton: some View {
@@ -513,6 +780,16 @@ struct FullPlayerView: View {
                         } else {
                             Text(source.displayName)
                         }
+                    }
+                }
+            }
+
+            if engine.hasCurrentTrackOrWorkSubtitles {
+                Section {
+                    Button {
+                        showSubtitlePickerSheet = true
+                    } label: {
+                        Label("切換至字幕 / 台本閱讀", systemImage: "captions.bubble")
                     }
                 }
             }
@@ -541,11 +818,11 @@ struct FullPlayerView: View {
                     )
             )
         }
-        .disabled(available.count <= 1)
-        .opacity(available.count <= 1 ? 0.65 : 1.0)
+        .disabled(available.count <= 1 && !engine.hasCurrentTrackOrWorkSubtitles)
+        .opacity(available.count <= 1 && !engine.hasCurrentTrackOrWorkSubtitles ? 0.65 : 1.0)
     }
 
-    // MARK: - Long-Press Video Variant Picker Sheet (Image 4 variants!)
+    // MARK: - Long-Press Video Variant Picker Sheet
 
     private var videoVariantPickerSheet: some View {
         let matchedVariants = engine.currentTrack?.videoVariants ?? []
@@ -566,6 +843,19 @@ struct FullPlayerView: View {
                     Section("本作品其他影片") {
                         ForEach(otherWorkVideos) { variant in
                             videoVariantRow(variant)
+                        }
+                    }
+                }
+
+                if engine.hasCurrentTrackOrWorkSubtitles {
+                    Section("文字字幕 / 台本") {
+                        Button {
+                            showVideoVariantSheet = false
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                showSubtitlePickerSheet = true
+                            }
+                        } label: {
+                            Label("選擇 .vtt / 台本檔案", systemImage: "captions.bubble")
                         }
                     }
                 }
@@ -666,6 +956,86 @@ struct FullPlayerView: View {
                             .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
+                }
+
+                Spacer()
+
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.body.weight(.semibold))
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+        }
+    }
+
+    // MARK: - Subtitle / 台本 Picker Sheet
+
+    private var subtitlePickerSheet: some View {
+        let matchedSubs = engine.currentTrack?.subtitles ?? []
+        let matchedIDs = Set(matchedSubs.map(\.id))
+        let otherSubs = (engine.currentWork?.allSubtitles ?? []).filter { !matchedIDs.contains($0.id) }
+
+        return NavigationStack {
+            List {
+                if !matchedSubs.isEmpty {
+                    Section("此音軌對應字幕 / 台本") {
+                        ForEach(matchedSubs) { sub in
+                            subtitlePickerRow(sub)
+                        }
+                    }
+                }
+
+                if !otherSubs.isEmpty {
+                    Section("本作品其他台本 / 字幕檔案") {
+                        ForEach(otherSubs) { sub in
+                            subtitlePickerRow(sub)
+                        }
+                    }
+                }
+
+                if engine.isSubtitleModeEnabled {
+                    Section {
+                        Button(role: .destructive) {
+                            engine.toggleSubtitleMode()
+                            showSubtitlePickerSheet = false
+                        } label: {
+                            Label("關閉字幕，切回封面顯示", systemImage: "photo")
+                        }
+                    }
+                }
+            }
+            .navigationTitle("選擇字幕 / 台本")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") {
+                        showSubtitlePickerSheet = false
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func subtitlePickerRow(_ sub: SubtitleItem) -> some View {
+        let isSelected = engine.isSubtitleModeEnabled && engine.selectedSubtitle?.id == sub.id
+        return Button {
+            engine.selectSubtitle(sub)
+            showSubtitlePickerSheet = false
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: sub.kind == .timed ? "captions.bubble" : "doc.text")
+                    .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(sub.displayLabel)
+                        .font(.body)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    Text("\(sub.sourceLabel) · \(sub.kind == .timed ? "時間軸同步字幕" : "純文字台本")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
 
                 Spacer()

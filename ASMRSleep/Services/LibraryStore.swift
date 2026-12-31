@@ -8,6 +8,10 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var importedFolders: [ImportedFolderBookmark] = []
     @Published private(set) var customCoverURLs: [String: URL] = [:]
     @Published private(set) var hiddenWorkIDs: Set<String> = []
+    @Published private(set) var favoriteWorkIDs: Set<String> = []
+    @Published private(set) var workTags: [String: [String]] = [:]
+    @Published private(set) var workVoiceActors: [String: [String]] = [:]
+    @Published private(set) var playlists: [WorkPlaylist] = []
     @Published var isScanning: Bool = false
     @Published var searchText: String = ""
     @Published var lastErrorMessage: String?
@@ -16,6 +20,10 @@ final class LibraryStore: ObservableObject {
     private let workDatesKey = "asmrsleep.workDateAdded.v1"
     private let customCoversKey = "asmrsleep.customCovers.v1"
     private let hiddenWorksKey = "asmrsleep.hiddenWorks.v1"
+    private let favoritesKey = "asmrsleep.favorites.v1"
+    private let tagsKey = "asmrsleep.workTags.v1"
+    private let voiceActorsKey = "asmrsleep.workVoiceActors.v1"
+    private let playlistsKey = "asmrsleep.playlists.v1"
 
     /// Active security-scoped URLs kept open while the app is running
     private var activeScopedURLs: [UUID: URL] = [:]
@@ -38,7 +46,7 @@ final class LibraryStore: ObservableObject {
 
     // MARK: - Computed Views
 
-    /// Works sorted by Date Added (newest first) and filtered by search query
+    /// Works sorted by Date Added (newest first) and filtered by search query (title, circle, tracks, tags, voice actors)
     var filteredWorks: [WorkItem] {
         let sorted = works.sorted { $0.dateAdded > $1.dateAdded }
         let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -47,8 +55,81 @@ final class LibraryStore: ObservableObject {
         return sorted.filter { work in
             work.title.lowercased().contains(query) ||
             work.circleName.lowercased().contains(query) ||
-            work.tracks.contains { $0.title.lowercased().contains(query) }
+            work.tracks.contains { $0.title.lowercased().contains(query) } ||
+            tags(for: work.id).contains { $0.lowercased().contains(query) } ||
+            voiceActors(for: work.id).contains { $0.lowercased().contains(query) }
         }
+    }
+
+    var filteredFavoriteWorks: [WorkItem] {
+        filteredWorks.filter { favoriteWorkIDs.contains($0.id) }
+    }
+
+    var allKnownTags: [String] {
+        let all = Set(workTags.values.flatMap { $0 })
+        return all.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    var allKnownVoiceActors: [String] {
+        let all = Set(workVoiceActors.values.flatMap { $0 })
+        return all.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    }
+
+    var filteredTagGroups: [NamedWorkGroup] {
+        let workByID = Dictionary(uniqueKeysWithValues: works.map { ($0.id, $0) })
+        var tagToWorks: [String: [WorkItem]] = [:]
+        for (workID, tags) in workTags {
+            guard let work = workByID[workID] else { continue }
+            for tag in tags {
+                tagToWorks[tag, default: []].append(work)
+            }
+        }
+        var groups = tagToWorks.map { name, list in
+            NamedWorkGroup(id: name, name: name, works: list.sorted { $0.dateAdded > $1.dateAdded })
+        }.sorted {
+            if $0.works.count != $1.works.count { return $0.works.count > $1.works.count }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !query.isEmpty {
+            groups = groups.filter {
+                $0.name.lowercased().contains(query) ||
+                $0.works.contains { $0.title.lowercased().contains(query) }
+            }
+        }
+        return groups
+    }
+
+    var filteredVoiceActorGroups: [NamedWorkGroup] {
+        let workByID = Dictionary(uniqueKeysWithValues: works.map { ($0.id, $0) })
+        var vaToWorks: [String: [WorkItem]] = [:]
+        for (workID, vas) in workVoiceActors {
+            guard let work = workByID[workID] else { continue }
+            for va in vas {
+                vaToWorks[va, default: []].append(work)
+            }
+        }
+        var groups = vaToWorks.map { name, list in
+            NamedWorkGroup(id: name, name: name, works: list.sorted { $0.dateAdded > $1.dateAdded })
+        }.sorted {
+            if $0.works.count != $1.works.count { return $0.works.count > $1.works.count }
+            return $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !query.isEmpty {
+            groups = groups.filter {
+                $0.name.lowercased().contains(query) ||
+                $0.works.contains { $0.title.lowercased().contains(query) }
+            }
+        }
+        return groups
+    }
+
+    func works(in playlist: WorkPlaylist) -> [WorkItem] {
+        let workByID = Dictionary(uniqueKeysWithValues: works.map { ($0.id, $0) })
+        return playlist.workIDs.compactMap { workByID[$0] }
     }
 
     /// Circles grouped hierarchically, filtered by search query
@@ -204,8 +285,104 @@ final class LibraryStore: ObservableObject {
             coverImageURL: newCoverURL,
             dateAdded: old.dateAdded,
             tracks: old.tracks,
-            allVideos: old.allVideos
+            allVideos: old.allVideos,
+            allSubtitles: old.allSubtitles
         )
+    }
+
+    // MARK: - Favorites, Tags, Voice Actors, Playlists
+
+    func isFavorite(_ workID: String) -> Bool {
+        favoriteWorkIDs.contains(workID)
+    }
+
+    func toggleFavorite(_ workID: String) {
+        if favoriteWorkIDs.contains(workID) {
+            favoriteWorkIDs.remove(workID)
+        } else {
+            favoriteWorkIDs.insert(workID)
+        }
+        saveFavorites()
+    }
+
+    func tags(for workID: String) -> [String] {
+        workTags[workID] ?? []
+    }
+
+    func addTag(_ rawTag: String, to workID: String) {
+        let cleaned = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        var list = workTags[workID] ?? []
+        if !list.contains(cleaned) {
+            list.append(cleaned)
+            workTags[workID] = list
+            saveTags()
+        }
+    }
+
+    func removeTag(_ tag: String, from workID: String) {
+        var list = workTags[workID] ?? []
+        list.removeAll { $0 == tag }
+        if list.isEmpty {
+            workTags.removeValue(forKey: workID)
+        } else {
+            workTags[workID] = list
+        }
+        saveTags()
+    }
+
+    func voiceActors(for workID: String) -> [String] {
+        workVoiceActors[workID] ?? []
+    }
+
+    func addVoiceActor(_ rawVA: String, to workID: String) {
+        let cleaned = rawVA.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        var list = workVoiceActors[workID] ?? []
+        if !list.contains(cleaned) {
+            list.append(cleaned)
+            workVoiceActors[workID] = list
+            saveVoiceActors()
+        }
+    }
+
+    func removeVoiceActor(_ va: String, from workID: String) {
+        var list = workVoiceActors[workID] ?? []
+        list.removeAll { $0 == va }
+        if list.isEmpty {
+            workVoiceActors.removeValue(forKey: workID)
+        } else {
+            workVoiceActors[workID] = list
+        }
+        saveVoiceActors()
+    }
+
+    func createPlaylist(name: String, initialWorkID: String? = nil) {
+        let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleaned.isEmpty else { return }
+        let ids = initialWorkID.map { [$0] } ?? []
+        let newPlaylist = WorkPlaylist(id: UUID(), name: cleaned, workIDs: ids, dateCreated: Date())
+        playlists.insert(newPlaylist, at: 0)
+        savePlaylists()
+    }
+
+    func deletePlaylist(_ playlist: WorkPlaylist) {
+        playlists.removeAll { $0.id == playlist.id }
+        savePlaylists()
+    }
+
+    func isWork(_ workID: String, inPlaylist playlistID: UUID) -> Bool {
+        playlists.first(where: { $0.id == playlistID })?.workIDs.contains(workID) ?? false
+    }
+
+    func toggleWork(_ workID: String, inPlaylist playlistID: UUID) {
+        guard let idx = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
+        if playlists[idx].workIDs.contains(workID) {
+            playlists[idx].workIDs.removeAll { $0 == workID }
+        } else {
+            playlists[idx].workIDs.append(workID)
+        }
+        savePlaylists()
     }
 
     // MARK: - Folder Import (Add Folder Button)
@@ -331,7 +508,8 @@ final class LibraryStore: ObservableObject {
                     coverImageURL: customURL,
                     dateAdded: work.dateAdded,
                     tracks: work.tracks,
-                    allVideos: work.allVideos
+                    allVideos: work.allVideos,
+                    allSubtitles: work.allSubtitles
                 ))
             } else {
                 finalWorks.append(work)
@@ -394,11 +572,55 @@ final class LibraryStore: ObservableObject {
            let decoded = try? JSONDecoder().decode(Set<String>.self, from: data) {
             hiddenWorkIDs = decoded
         }
+
+        if let data = UserDefaults.standard.data(forKey: favoritesKey),
+           let decoded = try? JSONDecoder().decode(Set<String>.self, from: data) {
+            favoriteWorkIDs = decoded
+        }
+
+        if let data = UserDefaults.standard.data(forKey: tagsKey),
+           let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
+            workTags = decoded
+        }
+
+        if let data = UserDefaults.standard.data(forKey: voiceActorsKey),
+           let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
+            workVoiceActors = decoded
+        }
+
+        if let data = UserDefaults.standard.data(forKey: playlistsKey),
+           let decoded = try? JSONDecoder().decode([WorkPlaylist].self, from: data) {
+            playlists = decoded
+        }
     }
 
     private func saveHiddenWorks() {
         if let data = try? JSONEncoder().encode(hiddenWorkIDs) {
             UserDefaults.standard.set(data, forKey: hiddenWorksKey)
+        }
+    }
+
+    private func saveFavorites() {
+        if let data = try? JSONEncoder().encode(favoriteWorkIDs) {
+            UserDefaults.standard.set(data, forKey: favoritesKey)
+        }
+    }
+
+    private func saveTags() {
+        if let data = try? JSONEncoder().encode(workTags) {
+            UserDefaults.standard.set(data, forKey: tagsKey)
+        }
+    }
+
+    private func saveVoiceActors() {
+        if let data = try? JSONEncoder().encode(workVoiceActors) {
+            UserDefaults.standard.set(data, forKey: voiceActorsKey)
+        }
+    }
+
+    private func savePlaylists() {
+        if let data = try? JSONEncoder().encode(playlists) {
+            UserDefaults.standard.set(data, forKey: playlistsKey)
         }
     }
 

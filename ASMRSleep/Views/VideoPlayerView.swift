@@ -157,13 +157,22 @@ struct FullscreenVideoPlayerView: View {
 
             Spacer()
 
-            // Center transport buttons
-            HStack(spacing: 48) {
+            // Center transport buttons matching Image 1 (|<  ↺5  ▶/⏸  ↻5  >|)
+            HStack(spacing: 32) {
                 Button {
                     engine.previousTrack()
                     scheduleAutoHide()
                 } label: {
-                    Image(systemName: "backward.fill")
+                    Image(systemName: "backward.end.fill")
+                        .font(.system(size: 24))
+                        .foregroundStyle(.white)
+                }
+
+                Button {
+                    engine.skipBackward(seconds: 5)
+                    scheduleAutoHide()
+                } label: {
+                    Image(systemName: "gobackward.5")
                         .font(.system(size: 28))
                         .foregroundStyle(.white)
                 }
@@ -180,11 +189,20 @@ struct FullscreenVideoPlayerView: View {
                 }
 
                 Button {
+                    engine.skipForward(seconds: 5)
+                    scheduleAutoHide()
+                } label: {
+                    Image(systemName: "goforward.5")
+                        .font(.system(size: 28))
+                        .foregroundStyle(.white)
+                }
+
+                Button {
                     engine.nextTrack(userInitiated: true)
                     scheduleAutoHide()
                 } label: {
-                    Image(systemName: "forward.fill")
-                        .font(.system(size: 28))
+                    Image(systemName: "forward.end.fill")
+                        .font(.system(size: 24))
                         .foregroundStyle(.white)
                 }
             }

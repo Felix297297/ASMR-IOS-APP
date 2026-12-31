@@ -1,11 +1,26 @@
 import Foundation
 import SwiftUI
 
-enum HomeTab: String, CaseIterable, Identifiable {
-    case works = "作品"
+enum AppSection: String, CaseIterable, Identifiable {
+    case library = "媒體庫"
+    case favorites = "我的收藏"
+    case playlists = "播放列表"
     case circles = "社團"
+    case tags = "標籤"
+    case voiceActors = "聲優"
 
     var id: String { rawValue }
+
+    var iconName: String {
+        switch self {
+        case .library: return "square.grid.2x2.fill"
+        case .favorites: return "heart.fill"
+        case .playlists: return "music.note.list"
+        case .circles: return "person.2.fill"
+        case .tags: return "tag.fill"
+        case .voiceActors: return "mic.fill"
+        }
+    }
 }
 
 enum AudioSourceType: String, CaseIterable, Codable, Hashable, Identifiable {
@@ -19,21 +34,21 @@ enum AudioSourceType: String, CaseIterable, Codable, Hashable, Identifiable {
 
     var shortBadge: String {
         switch self {
-        case .flac: return "FLAC"
+        case .flac: return "無損"
         case .mp3: return "MP3"
-        case .seCutFlac: return "SE·FLAC"
-        case .seCutMp3: return "SE·MP3"
-        case .seCut: return "SEcut"
+        case .seCutFlac: return "noSE·無損"
+        case .seCutMp3: return "noSE·MP3"
+        case .seCut: return "noSE"
         }
     }
 
     var displayName: String {
         switch self {
-        case .flac: return "FLAC 無損音質"
+        case .flac: return "FLAC / WAV 無損音質"
         case .mp3: return "MP3 標準音質"
-        case .seCutFlac: return "SEcut (FLAC 無損)"
-        case .seCutMp3: return "SEcut (MP3)"
-        case .seCut: return "SEcut (無效果音)"
+        case .seCutFlac: return "SEcut / noSE (無損)"
+        case .seCutMp3: return "SEcut / noSE (MP3)"
+        case .seCut: return "SEcut / noSE (無效果音)"
         }
     }
 
@@ -50,6 +65,36 @@ enum AudioSourceType: String, CaseIterable, Codable, Hashable, Identifiable {
     var isLossless: Bool {
         self == .flac || self == .seCutFlac
     }
+}
+
+enum SubtitleKind: String, Codable, Hashable {
+    case timed      // .vtt, .srt, .lrc
+    case plainText  // .txt script (台本)
+}
+
+struct SubtitleItem: Identifiable, Hashable, Codable {
+    let id: String
+    let url: URL
+    let fileName: String
+    let displayLabel: String
+    let sourceLabel: String   // e.g. "主資料夾" or "台本"
+    let kind: SubtitleKind
+
+    init(url: URL, displayLabel: String, sourceLabel: String, kind: SubtitleKind) {
+        self.id = url.standardizedFileURL.path
+        self.url = url
+        self.fileName = url.lastPathComponent
+        self.displayLabel = displayLabel
+        self.sourceLabel = sourceLabel
+        self.kind = kind
+    }
+}
+
+struct SubtitleCue: Identifiable, Equatable {
+    let id: Int
+    let startTime: TimeInterval
+    let endTime: TimeInterval
+    let text: String
 }
 
 struct VideoVariant: Identifiable, Hashable, Codable {
@@ -78,6 +123,7 @@ struct TrackItem: Identifiable, Hashable {
     let duration: TimeInterval
     let audioURLs: [AudioSourceType: URL]
     let videoVariants: [VideoVariant]
+    let subtitles: [SubtitleItem]
 
     var availableAudioSources: [AudioSourceType] {
         audioURLs.keys.sorted { $0.sortOrder < $1.sortOrder }
@@ -87,11 +133,14 @@ struct TrackItem: Identifiable, Hashable {
         !videoVariants.isEmpty
     }
 
+    var hasSubtitles: Bool {
+        !subtitles.isEmpty
+    }
+
     func resolvedAudio(preferred: AudioSourceType) -> (source: AudioSourceType, url: URL)? {
         if let url = audioURLs[preferred] {
             return (preferred, url)
         }
-        // Fallback priority: FLAC -> MP3 -> SEcut variants
         let fallbackOrder: [AudioSourceType] = [.flac, .mp3, .seCutFlac, .seCutMp3, .seCut]
         for source in fallbackOrder {
             if let url = audioURLs[source] {
@@ -112,6 +161,7 @@ struct WorkItem: Identifiable, Hashable {
     let dateAdded: Date
     let tracks: [TrackItem]
     let allVideos: [VideoVariant]
+    let allSubtitles: [SubtitleItem]
 
     var availableAudioSources: [AudioSourceType] {
         var set = Set<AudioSourceType>()
@@ -125,6 +175,10 @@ struct WorkItem: Identifiable, Hashable {
 
     var hasAnyVideo: Bool {
         !allVideos.isEmpty || tracks.contains { $0.hasVideo }
+    }
+
+    var hasAnySubtitles: Bool {
+        !allSubtitles.isEmpty || tracks.contains { $0.hasSubtitles }
     }
 
     var totalDuration: TimeInterval {
@@ -144,6 +198,23 @@ struct CircleGroup: Identifiable, Hashable {
     var latestDateAdded: Date {
         works.map(\.dateAdded).max() ?? .distantPast
     }
+}
+
+struct NamedWorkGroup: Identifiable, Hashable {
+    let id: String
+    let name: String
+    let works: [WorkItem]
+
+    var coverImageURL: URL? {
+        works.first(where: { $0.coverImageURL != nil })?.coverImageURL
+    }
+}
+
+struct WorkPlaylist: Identifiable, Codable, Hashable {
+    let id: UUID
+    var name: String
+    var workIDs: [String]
+    let dateCreated: Date
 }
 
 struct ImportedFolderBookmark: Identifiable, Codable, Hashable {

@@ -1,13 +1,16 @@
 import SwiftUI
 import UIKit
 
-/// Image 5-inspired Work Detail page:
-/// - Full edge-to-edge Apple Music cover-colored ambient backdrop (top to bottom)
-/// - Native left-edge swipe-to-go-back gesture enabled
+/// Image 5-inspired Work Detail page + Image 3-inspired Tags & Voice Actor chips (in our dark Apple Music glass aesthetic):
+/// - Full edge-to-edge Apple Music cover-colored ambient backdrop
+/// - Native left-edge swipe-to-go-back gesture
 /// - Centered 4:3 (560x420) cover art (tappable to add/change custom cover)
-/// - Strict sequential Play button (1 -> 2 -> 3, no in-work shuffle)
+/// - Wrapping Tag chips & Voice Actor chips with `+` add buttons
+/// - Action row: Favorite ♥ | ▶ 播放 (strict 1->2->3) | + 播放列表
 struct WorkDetailView: View {
     let work: WorkItem
+    var onTapTag: ((String) -> Void)? = nil
+    var onTapVoiceActor: ((String) -> Void)? = nil
 
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var engine: AudioVideoSyncEngine
@@ -18,20 +21,33 @@ struct WorkDetailView: View {
     @State private var showPhotoLibraryPicker: Bool = false
     @State private var showDocumentImagePicker: Bool = false
     @State private var showDeleteConfirmDialog: Bool = false
+    @State private var showTagEditor: Bool = false
+    @State private var showVoiceActorEditor: Bool = false
+    @State private var showPlaylistPicker: Bool = false
 
     private var effectiveCoverURL: URL? {
         library.coverURL(for: work)
     }
 
+    private var workTags: [String] {
+        library.tags(for: work.id)
+    }
+
+    private var workVoiceActors: [String] {
+        library.voiceActors(for: work.id)
+    }
+
+    private var isFavorited: Bool {
+        library.isFavorite(work.id)
+    }
+
     var body: some View {
         ZStack(alignment: .top) {
-            // Full-screen Apple Music style cover-colored backdrop (fills entire outer area top to bottom!)
             appleMusicBackdrop
                 .ignoresSafeArea()
 
             ScrollView {
-                VStack(spacing: 20) {
-                    // Top custom bar spacing
+                VStack(spacing: 18) {
                     Spacer().frame(height: 50)
 
                     // Centered 4:3 (560x420) Cover Art + Add/Change Cover button
@@ -75,7 +91,7 @@ struct WorkDetailView: View {
                         }
                     }
                     .buttonStyle(.plain)
-                    .frame(maxWidth: 290)
+                    .frame(maxWidth: 280)
                     .padding(.horizontal, 36)
 
                     // Work Title, Circle Name & Format Metadata
@@ -97,8 +113,20 @@ struct WorkDetailView: View {
                             .padding(.top, 2)
                     }
 
-                    // Action Row: Primary Play button only (strict 1 -> 2 -> 3 order, no in-work shuffle!)
-                    HStack(spacing: 16) {
+                    // Action Row: ♥ Favorite | ▶ 播放 (strict 1->2->3) | + 播放列表
+                    HStack(spacing: 18) {
+                        Button {
+                            library.toggleFavorite(work.id)
+                        } label: {
+                            Image(systemName: isFavorited ? "heart.fill" : "heart")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(isFavorited ? Color(red: 1.0, green: 0.36, blue: 0.48) : Color.white)
+                                .frame(width: 46, height: 46)
+                                .background(.white.opacity(0.14), in: Circle())
+                                .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.6))
+                        }
+                        .buttonStyle(.plain)
+
                         Button {
                             let latestWork = library.works.first(where: { $0.id == work.id }) ?? work
                             engine.play(work: latestWork, startingAt: 0)
@@ -109,15 +137,31 @@ struct WorkDetailView: View {
                                 Text("播放")
                                     .font(.subheadline.weight(.bold))
                             }
-                            .frame(minWidth: 168)
+                            .frame(minWidth: 164)
                             .padding(.vertical, 13)
                             .padding(.horizontal, 24)
                             .background(Capsule().fill(Color.white))
                             .foregroundStyle(Color.black)
                         }
                         .buttonStyle(.plain)
+
+                        Button {
+                            showPlaylistPicker = true
+                        } label: {
+                            Image(systemName: "text.badge.plus")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.white)
+                                .frame(width: 46, height: 46)
+                                .background(.white.opacity(0.14), in: Circle())
+                                .overlay(Circle().strokeBorder(.white.opacity(0.18), lineWidth: 0.6))
+                        }
+                        .buttonStyle(.plain)
                     }
                     .padding(.top, 2)
+
+                    // Image 3-inspired Tags & Voice Actors chips (styled in our Apple Music dark glass theme!)
+                    metadataChipsSection
+                        .padding(.horizontal, 18)
 
                     // Track List (strict 1, 2, 3... order with auto-extracted titles)
                     LazyVStack(spacing: 0) {
@@ -152,12 +196,24 @@ struct WorkDetailView: View {
                                             .lineLimit(2)
                                             .multilineTextAlignment(.leading)
 
-                                        if track.hasVideo {
-                                            HStack(spacing: 4) {
-                                                Image(systemName: "captions.bubble")
-                                                    .font(.caption2)
-                                                Text(track.videoVariants.count > 1 ? "字幕視頻 (\(track.videoVariants.count) 種)" : "字幕視頻")
-                                                    .font(.caption2)
+                                        if track.hasVideo || track.hasSubtitles {
+                                            HStack(spacing: 8) {
+                                                if track.hasVideo {
+                                                    HStack(spacing: 3) {
+                                                        Image(systemName: "play.rectangle")
+                                                            .font(.caption2)
+                                                        Text(track.videoVariants.count > 1 ? "字幕視頻 (\(track.videoVariants.count))" : "字幕視頻")
+                                                            .font(.caption2)
+                                                    }
+                                                }
+                                                if track.hasSubtitles {
+                                                    HStack(spacing: 3) {
+                                                        Image(systemName: "captions.bubble")
+                                                            .font(.caption2)
+                                                        Text(track.subtitles.count > 1 ? "字幕/台本 (\(track.subtitles.count))" : "字幕/台本")
+                                                            .font(.caption2)
+                                                    }
+                                                }
                                             }
                                             .foregroundStyle(.white.opacity(0.60))
                                         }
@@ -182,9 +238,8 @@ struct WorkDetailView: View {
                                 .padding(.leading, 56)
                         }
                     }
-                    .padding(.top, 6)
+                    .padding(.top, 2)
 
-                    // Footer summary (matching Image 5 bottom)
                     Text("\(work.tracks.count) 個音軌，\(TimeFormatterHelper.formatDurationSummary(work.totalDuration))")
                         .font(.footnote)
                         .foregroundStyle(.white.opacity(0.60))
@@ -195,7 +250,7 @@ struct WorkDetailView: View {
                 }
             }
 
-            // Floating translucent top navigation bar (Image 5 style: Back `<` on left, `...` menu on right)
+            // Floating translucent top navigation bar
             HStack {
                 Button {
                     dismiss()
@@ -211,6 +266,24 @@ struct WorkDetailView: View {
                 Spacer()
 
                 Menu {
+                    Section("標籤與配音員") {
+                        Button {
+                            showTagEditor = true
+                        } label: {
+                            Label("編輯標籤", systemImage: "tag")
+                        }
+                        Button {
+                            showVoiceActorEditor = true
+                        } label: {
+                            Label("編輯配音員", systemImage: "mic")
+                        }
+                        Button {
+                            showPlaylistPicker = true
+                        } label: {
+                            Label("加入播放列表", systemImage: "text.badge.plus")
+                        }
+                    }
+
                     Section("作品封面") {
                         Button {
                             showPhotoLibraryPicker = true
@@ -317,6 +390,30 @@ struct WorkDetailView: View {
             }
             .ignoresSafeArea()
         }
+        .sheet(isPresented: $showTagEditor) {
+            MetadataChipEditorSheet(
+                title: "編輯作品標籤",
+                placeholder: "輸入標籤（可用逗號分隔多個）",
+                currentItems: workTags,
+                suggestions: library.allKnownTags,
+                onAdd: { item in library.addTag(item, to: work.id) },
+                onRemove: { item in library.removeTag(item, from: work.id) }
+            )
+        }
+        .sheet(isPresented: $showVoiceActorEditor) {
+            MetadataChipEditorSheet(
+                title: "編輯配音員 / 聲優",
+                placeholder: "輸入配音員名稱（可用逗號分隔）",
+                currentItems: workVoiceActors,
+                suggestions: library.allKnownVoiceActors,
+                onAdd: { item in library.addVoiceActor(item, to: work.id) },
+                onRemove: { item in library.removeVoiceActor(item, from: work.id) }
+            )
+        }
+        .sheet(isPresented: $showPlaylistPicker) {
+            AddWorkToPlaylistSheet(workID: work.id)
+                .environmentObject(library)
+        }
         .onAppear {
             refreshAmbientPalette()
         }
@@ -325,10 +422,115 @@ struct WorkDetailView: View {
         }
     }
 
+    // MARK: - Image 3-inspired Tags & Voice Actors Chips (in our Apple Music Glass Aesthetic)
+
+    private var metadataChipsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            // Tags Row
+            FlowLayout(horizontalSpacing: 7, verticalSpacing: 7) {
+                ForEach(workTags, id: \.self) { tag in
+                    Button {
+                        onTapTag?(tag)
+                    } label: {
+                        Text(tag)
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.white.opacity(0.92))
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 6)
+                            .background(
+                                Capsule()
+                                    .fill(.white.opacity(0.14))
+                                    .overlay(Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 0.6))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                // `+` Add Tag chip (like Image 3!)
+                Button {
+                    showTagEditor = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.caption2.weight(.bold))
+                        if workTags.isEmpty {
+                            Text("標籤")
+                                .font(.caption.weight(.medium))
+                        }
+                    }
+                    .foregroundStyle(.white.opacity(0.9))
+                    .padding(.horizontal, workTags.isEmpty ? 11 : 9)
+                    .padding(.vertical, 6)
+                    .background(
+                        Capsule()
+                            .fill(Color.accentColor.opacity(0.45))
+                            .overlay(Capsule().strokeBorder(.white.opacity(0.24), lineWidth: 0.6))
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+
+            // Voice Actors (配音員 / 聲優) Row — softly emerald-tinted glass pills echoing Image 3's green VA badge
+            FlowLayout(horizontalSpacing: 7, verticalSpacing: 7) {
+                ForEach(workVoiceActors, id: \.self) { va in
+                    Button {
+                        onTapVoiceActor?(va)
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "mic.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(va)
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color(red: 0.14, green: 0.52, blue: 0.36).opacity(0.68))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                        .strokeBorder(.white.opacity(0.22), lineWidth: 0.6)
+                                )
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                // `+` Add Voice Actor chip
+                Button {
+                    showVoiceActorEditor = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: workVoiceActors.isEmpty ? "mic.badge.plus" : "plus")
+                            .font(.caption2.weight(.bold))
+                        if workVoiceActors.isEmpty {
+                            Text("配音員")
+                                .font(.caption.weight(.medium))
+                        }
+                    }
+                    .foregroundStyle(.white.opacity(0.9))
+                    .padding(.horizontal, workVoiceActors.isEmpty ? 11 : 9)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color(red: 0.14, green: 0.52, blue: 0.36).opacity(0.35))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(.white.opacity(0.20), lineWidth: 0.6)
+                            )
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
     private var appleMusicBackdrop: some View {
         GeometryReader { geo in
             ZStack {
-                // Base rich cover-derived gradient spanning the ENTIRE screen (top -> middle -> bottom)
                 LinearGradient(
                     stops: [
                         .init(color: palette.top, location: 0.0),
@@ -339,7 +541,6 @@ struct WorkDetailView: View {
                     endPoint: .bottom
                 )
 
-                // Soft Apple Music blurred artwork aura constrained strictly to viewport bounds
                 if let coverURL = effectiveCoverURL {
                     CoverImageView(
                         url: coverURL,
@@ -354,7 +555,6 @@ struct WorkDetailView: View {
                     .clipped()
                 }
 
-                // Gentle readability veil so white text stays crisp regardless of cover brightness
                 LinearGradient(
                     colors: [
                         Color.black.opacity(0.10),
@@ -393,6 +593,192 @@ struct WorkDetailView: View {
         if work.hasAnyVideo {
             parts.append("字幕視頻")
         }
+        if work.hasAnySubtitles {
+            parts.append("字幕/台本")
+        }
         return parts.joined(separator: " · ")
+    }
+}
+
+/// Clean reusable editor sheet for adding/removing Tags or Voice Actors on a work.
+struct MetadataChipEditorSheet: View {
+    let title: String
+    let placeholder: String
+    let currentItems: [String]
+    let suggestions: [String]
+    let onAdd: (String) -> Void
+    let onRemove: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var inputText: String = ""
+
+    private var unusedSuggestions: [String] {
+        suggestions.filter { !currentItems.contains($0) }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("新增項目") {
+                    HStack(spacing: 10) {
+                        TextField(placeholder, text: $inputText)
+                            .submitLabel(.done)
+                            .onSubmit {
+                                commitInput()
+                            }
+
+                        Button("加入") {
+                            commitInput()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
+                if !currentItems.isEmpty {
+                    Section("目前已加入（點擊移除）") {
+                        FlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                            ForEach(currentItems, id: \.self) { item in
+                                Button {
+                                    onRemove(item)
+                                } label: {
+                                    HStack(spacing: 5) {
+                                        Text(item)
+                                            .font(.subheadline)
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(Capsule().fill(Color.white.opacity(0.12)))
+                                    .foregroundStyle(.primary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+
+                if !unusedSuggestions.isEmpty {
+                    Section("快速選取已用過的項目") {
+                        FlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+                            ForEach(unusedSuggestions, id: \.self) { item in
+                                Button {
+                                    onAdd(item)
+                                } label: {
+                                    HStack(spacing: 4) {
+                                        Image(systemName: "plus")
+                                            .font(.caption2.weight(.bold))
+                                        Text(item)
+                                            .font(.subheadline)
+                                    }
+                                    .padding(.horizontal, 11)
+                                    .padding(.vertical, 6)
+                                    .background(Capsule().fill(Color.accentColor.opacity(0.22)))
+                                    .foregroundStyle(.primary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
+                }
+            }
+            .navigationTitle(title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") {
+                        commitInput()
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func commitInput() {
+        let separators = CharacterSet(charactersIn: ",，、;；")
+        let parts = inputText.components(separatedBy: separators)
+        for part in parts {
+            let trimmed = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                onAdd(trimmed)
+            }
+        }
+        inputText = ""
+    }
+}
+
+/// Sheet to add/remove a work from custom playlists or create a new playlist inline.
+struct AddWorkToPlaylistSheet: View {
+    let workID: String
+
+    @EnvironmentObject private var library: LibraryStore
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var newName: String = ""
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section("建立新播放列表並加入") {
+                    HStack(spacing: 10) {
+                        TextField("輸入列表名稱…", text: $newName)
+                            .submitLabel(.done)
+                            .onSubmit { createAndAdd() }
+
+                        Button("建立") {
+                            createAndAdd()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(newName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+
+                if !library.playlists.isEmpty {
+                    Section("選擇播放列表") {
+                        ForEach(library.playlists) { playlist in
+                            let included = library.isWork(workID, inPlaylist: playlist.id)
+                            Button {
+                                library.toggleWork(workID, inPlaylist: playlist.id)
+                            } label: {
+                                HStack {
+                                    Label(playlist.name, systemImage: "music.note.list")
+                                        .foregroundStyle(.primary)
+                                    Spacer()
+                                    if included {
+                                        Image(systemName: "checkmark")
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .navigationTitle("加入播放列表")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func createAndAdd() {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        library.createPlaylist(name: trimmed, initialWorkID: workID)
+        newName = ""
     }
 }

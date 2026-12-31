@@ -4,10 +4,6 @@ import UIKit
 
 enum LibraryScanner {
 
-    struct ScanResult {
-        let works: [WorkItem]
-    }
-
     static func scanRoot(
         rootURL: URL,
         rootBookmarkID: UUID?,
@@ -30,7 +26,7 @@ enum LibraryScanner {
         return results
     }
 
-    // MARK: - Work Directory Discovery
+    // MARK: - Work Directory Discovery (Supports Both Standard DLsite & Image 4/5 Nested Main+台本 Structures!)
 
     private static func discoverWorkDirectories(in directory: URL, depth: Int, maxDepth: Int) -> [URL] {
         guard depth <= maxDepth else { return [] }
@@ -49,12 +45,27 @@ enum LibraryScanner {
             .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
         let files = validEntries.filter { !isDirectory($0) }
 
-        // Check if this directory itself is a Work directory
+        // If THIS directory itself is a Work directory, stop descending here
         if isWorkDirectory(directory: directory, subdirs: subdirs, files: files) {
             return [directory]
         }
 
-        // Otherwise recurse into subdirectories (e.g., Library -> [Circle] -> Work)
+        // If THIS directory is a bracketed Circle folder like `[社團名]` or `［社團名］`,
+        // every immediate child subdirectory that contains audio anywhere inside IS a Level-2 Work directory!
+        // This guarantees Image 4's structure (`[Circle] / WorkName / { MainFolder, 台本Folder }`) stays ONE unified Work!
+        if FilenameParser.extractBracketedCircle(from: directory.lastPathComponent) != nil {
+            var worksInCircle: [URL] = []
+            for child in subdirs {
+                if folderContainsAudioFiles(child, maxDepth: 4) {
+                    worksInCircle.append(child)
+                }
+            }
+            if !worksInCircle.isEmpty {
+                return worksInCircle
+            }
+        }
+
+        // Otherwise recurse into subdirectories (e.g., Root -> [Circle] -> Work)
         var found: [URL] = []
         for sub in subdirs {
             found.append(contentsOf: discoverWorkDirectories(in: sub, depth: depth + 1, maxDepth: maxDepth))
@@ -63,7 +74,7 @@ enum LibraryScanner {
     }
 
     private static func isWorkDirectory(directory: URL, subdirs: [URL], files: [URL]) -> Bool {
-        // Direct audio files inside this folder -> it's a work folder
+        // 1. Direct audio files inside this folder -> it's a work folder
         let hasDirectAudio = files.contains {
             FilenameParser.allAudioExtensions.contains($0.pathExtension.lowercased())
         }
@@ -71,17 +82,65 @@ enum LibraryScanner {
             return true
         }
 
-        // Check if immediate subfolders look like Level-3 DLsite media folders (mp3, flac, SEcut, 字幕視頻)
+        // 2. Standard DLsite Level-3 media subfolders (`mp3`, `flac`, `SEcut`, `noSE`, `字幕視頻`)
         var recognizedMediaSubfolders = 0
+        var hasScriptSubfolder = false
+        var audioContainingOtherSubfolders = 0
+
         for sub in subdirs {
             let category = FilenameParser.classifySubfolder(name: sub.lastPathComponent)
-            if category == .mp3 || category == .flac || category == .seCut || category == .video {
+            switch category {
+            case .mp3, .flac, .seCut, .video:
                 if folderContainsMediaFiles(sub, maxDepth: 2) {
                     recognizedMediaSubfolders += 1
                 }
+            case .script:
+                hasScriptSubfolder = true
+            case .bonus, .image:
+                break
+            case .other:
+                // Only count non-bracketed subfolders as potential nested main folders
+                if FilenameParser.extractBracketedCircle(from: sub.lastPathComponent) == nil,
+                   folderContainsAudioFiles(sub, maxDepth: 2) {
+                    audioContainingOtherSubfolders += 1
+                }
             }
         }
-        return recognizedMediaSubfolders > 0
+
+        if recognizedMediaSubfolders > 0 {
+            return true
+        }
+
+        // 3. Image 4 / Kikoeru structure: sibling `主文件夾` (audio) + `大家一起來翻譯_台本` (script)
+        if hasScriptSubfolder && audioContainingOtherSubfolders == 1 {
+            return true
+        }
+
+        return false
+    }
+
+    private static func folderContainsAudioFiles(_ folder: URL, maxDepth: Int) -> Bool {
+        guard maxDepth >= 0 else { return false }
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: folder,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return false
+        }
+        for entry in entries where !isIgnoredEntry(entry) {
+            if isDirectory(entry) {
+                if maxDepth > 0 && folderContainsAudioFiles(entry, maxDepth: maxDepth - 1) {
+                    return true
+                }
+            } else {
+                if FilenameParser.allAudioExtensions.contains(entry.pathExtension.lowercased()) {
+                    return true
+                }
+            }
+        }
+        return false
     }
 
     private static func folderContainsMediaFiles(_ folder: URL, maxDepth: Int) -> Bool {
@@ -109,6 +168,131 @@ enum LibraryScanner {
         return false
     }
 
+    // MARK: - Recursive Work Media Harvester (Handles Both Classic DLsite & Image 4/5 Nested Main + 台本)
+
+    private struct HarvestedWorkContent {
+        var audioBuckets: [AudioSourceType: [URL]] = [:]
+        var videoFiles: [URL] = []
+        var subtitleItems: [SubtitleItem] = []
+        var rootImageFiles: [URL] = []
+        var fallbackImageFiles: [URL] = []
+    }
+
+    private static func harvestWorkFolder(
+        folder: URL,
+        depth: Int,
+        inSECut: Bool,
+        inFlac: Bool,
+        inMp3: Bool,
+        inScript: Bool,
+        inBonus: Bool,
+        sourceLabel: String,
+        into content: inout HarvestedWorkContent
+    ) {
+        guard depth <= 4 else { return }
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: folder,
+            includingPropertiesForKeys: [.isDirectoryKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        let valid = entries.filter { !isIgnoredEntry($0) }
+        let subdirs = valid.filter { isDirectory($0) }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+        let files = valid.filter { !isDirectory($0) }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+
+        for file in files {
+            let ext = file.pathExtension.lowercased()
+            let fileName = file.lastPathComponent
+
+            if FilenameParser.allAudioExtensions.contains(ext) {
+                // Avoid pulling unrelated bonus audio into main tracks unless there's nothing else
+                if inBonus { continue }
+                let isLossless = FilenameParser.losslessExtensions.contains(ext)
+                let sourceType: AudioSourceType
+                if inSECut {
+                    sourceType = isLossless ? .seCutFlac : .seCutMp3
+                } else if inFlac {
+                    sourceType = .flac
+                } else if inMp3 {
+                    sourceType = .mp3
+                } else {
+                    sourceType = isLossless ? .flac : .mp3
+                }
+                content.audioBuckets[sourceType, default: []].append(file)
+            } else if FilenameParser.videoExtensions.contains(ext) {
+                if !inBonus {
+                    content.videoFiles.append(file)
+                }
+            } else if FilenameParser.timedSubtitleExtensions.contains(ext) {
+                let cleanStem = FilenameParser.stripMediaAndSubtitleExtensions(from: fileName)
+                let item = SubtitleItem(
+                    url: file,
+                    displayLabel: cleanStem.isEmpty ? fileName : cleanStem,
+                    sourceLabel: sourceLabel,
+                    kind: .timed
+                )
+                content.subtitleItems.append(item)
+            } else if FilenameParser.plainScriptExtensions.contains(ext) {
+                // Include .txt scripts (skip generic readme/license unless inside a dedicated script folder)
+                if inScript || !FilenameParser.isIgnoredInfoTextFile(fileName) {
+                    let cleanStem = FilenameParser.stripMediaAndSubtitleExtensions(from: fileName)
+                    let item = SubtitleItem(
+                        url: file,
+                        displayLabel: cleanStem.isEmpty ? fileName : cleanStem,
+                        sourceLabel: inScript ? sourceLabel : "台本",
+                        kind: .plainText
+                    )
+                    content.subtitleItems.append(item)
+                }
+            } else if FilenameParser.imageExtensions.contains(ext) {
+                if depth == 0 {
+                    content.rootImageFiles.append(file)
+                } else {
+                    content.fallbackImageFiles.append(file)
+                }
+            }
+        }
+
+        for sub in subdirs {
+            let subName = sub.lastPathComponent
+            let category = FilenameParser.classifySubfolder(name: subName)
+
+            let nextSECut = inSECut || (category == .seCut)
+            let nextFlac = inFlac || (category == .flac)
+            let nextMp3 = inMp3 || (category == .mp3)
+            let nextScript = inScript || (category == .script)
+            let nextBonus = inBonus || (category == .bonus)
+
+            let nextSourceLabel: String
+            if category == .seCut {
+                nextSourceLabel = "noSE"
+            } else if category == .script {
+                nextSourceLabel = subName.count > 16 ? "台本" : subName
+            } else if depth == 0 && category == .other {
+                nextSourceLabel = "主資料夾"
+            } else {
+                nextSourceLabel = sourceLabel
+            }
+
+            harvestWorkFolder(
+                folder: sub,
+                depth: depth + 1,
+                inSECut: nextSECut,
+                inFlac: nextFlac,
+                inMp3: nextMp3,
+                inScript: nextScript,
+                inBonus: nextBonus,
+                sourceLabel: nextSourceLabel,
+                into: &content
+            )
+        }
+    }
+
     // MARK: - Build WorkItem
 
     private static func buildWorkItem(
@@ -118,20 +302,6 @@ enum LibraryScanner {
         existingDateMap: [String: Date],
         batchOffsetIndex: Int
     ) async -> WorkItem? {
-        let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(
-            at: workDir,
-            includingPropertiesForKeys: [.isDirectoryKey, .creationDateKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return nil
-        }
-
-        let validEntries = entries.filter { !isIgnoredEntry($0) }
-        let subdirs = validEntries.filter { isDirectory($0) }
-        let directFiles = validEntries.filter { !isDirectory($0) }
-
-        // Resolve Work Title and Circle Name
         let (inlineCircle, parsedWorkTitle) = FilenameParser.splitCircleAndWorkTitle(from: workDir.lastPathComponent)
         let circleName = resolveCircleName(
             workDir: workDir,
@@ -139,93 +309,61 @@ enum LibraryScanner {
             inlineCircle: inlineCircle
         )
 
-        // Collect audio files by source type and subtitle videos
-        var audioBuckets: [AudioSourceType: [URL]] = [:]
-        var videoFiles: [URL] = []
-        var imageSearchFolders: [URL] = []
-
-        // 1. Direct files in work root
-        for file in directFiles {
-            let ext = file.pathExtension.lowercased()
-            if FilenameParser.losslessExtensions.contains(ext) {
-                audioBuckets[.flac, default: []].append(file)
-            } else if FilenameParser.lossyAudioExtensions.contains(ext) {
-                audioBuckets[.mp3, default: []].append(file)
-            } else if FilenameParser.videoExtensions.contains(ext) {
-                videoFiles.append(file)
-            }
-        }
-
-        // 2. Level-3 subfolders (mp3, flac, SEcut, 字幕視頻, etc.)
-        for sub in subdirs {
-            let category = FilenameParser.classifySubfolder(name: sub.lastPathComponent)
-            switch category {
-            case .flac:
-                let files = collectFiles(in: sub, extensions: FilenameParser.allAudioExtensions, maxDepth: 2)
-                if !files.isEmpty {
-                    audioBuckets[.flac, default: []].append(contentsOf: files)
-                }
-            case .mp3:
-                let files = collectFiles(in: sub, extensions: FilenameParser.allAudioExtensions, maxDepth: 2)
-                if !files.isEmpty {
-                    audioBuckets[.mp3, default: []].append(contentsOf: files)
-                }
-            case .seCut:
-                collectSECutFiles(in: sub, into: &audioBuckets)
-            case .video:
-                let files = collectFiles(in: sub, extensions: FilenameParser.videoExtensions, maxDepth: 2)
-                videoFiles.append(contentsOf: files)
-            case .image:
-                imageSearchFolders.append(sub)
-            case .other:
-                // Some DLsite works have non-standard folder names; inspect contents only if needed
-                let vids = collectFiles(in: sub, extensions: FilenameParser.videoExtensions, maxDepth: 1)
-                if !vids.isEmpty {
-                    videoFiles.append(contentsOf: vids)
-                } else {
-                    imageSearchFolders.append(sub)
-                }
-            }
-        }
+        var harvested = HarvestedWorkContent()
+        harvestWorkFolder(
+            folder: workDir,
+            depth: 0,
+            inSECut: false,
+            inFlac: false,
+            inMp3: false,
+            inScript: false,
+            inBonus: false,
+            sourceLabel: "主資料夾",
+            into: &harvested
+        )
 
         // Sort each audio bucket naturally
-        for (source, urls) in audioBuckets {
-            audioBuckets[source] = sortMediaURLs(urls)
+        for (source, urls) in harvested.audioBuckets {
+            harvested.audioBuckets[source] = sortMediaURLs(urls)
         }
-        videoFiles = sortMediaURLs(videoFiles)
+        let videoFiles = sortMediaURLs(harvested.videoFiles)
 
         // Must have at least one audio track
         let preferredBackboneOrder: [AudioSourceType] = [.flac, .mp3, .seCutFlac, .seCutMp3, .seCut]
-        guard let backboneSource = preferredBackboneOrder.first(where: { !(audioBuckets[$0]?.isEmpty ?? true) }),
-              let backboneURLs = audioBuckets[backboneSource],
+        guard let backboneSource = preferredBackboneOrder.first(where: { !(harvested.audioBuckets[$0]?.isEmpty ?? true) }),
+              let backboneURLs = harvested.audioBuckets[backboneSource],
               !backboneURLs.isEmpty else {
             return nil
         }
 
-        // Parse backbone track names and load durations
         struct DraftTrack {
             let orderIndex: Int
             let parsed: ParsedTrackName
+            let rawStem: String
             var duration: TimeInterval
             var audioURLs: [AudioSourceType: URL]
             var videos: [VideoVariant]
+            var subtitles: [SubtitleItem]
         }
 
         var drafts: [DraftTrack] = []
         for (idx, url) in backboneURLs.enumerated() {
             let parsed = FilenameParser.parseTrackFilename(url.lastPathComponent)
+            let rawStem = FilenameParser.stripMediaAndSubtitleExtensions(from: url.lastPathComponent).lowercased()
             let duration = await loadMediaDuration(url: url)
             drafts.append(DraftTrack(
                 orderIndex: idx + 1,
                 parsed: parsed,
+                rawStem: rawStem,
                 duration: duration,
                 audioURLs: [backboneSource: url],
-                videos: []
+                videos: [],
+                subtitles: []
             ))
         }
 
-        // Align other audio formats (e.g. MP3, SEcut) to backbone tracks
-        for (source, urls) in audioBuckets where source != backboneSource && !urls.isEmpty {
+        // Align other audio formats (MP3, FLAC, noSE / SEcut) to backbone tracks
+        for (source, urls) in harvested.audioBuckets where source != backboneSource && !urls.isEmpty {
             let parsedOthers = urls.map { ($0, FilenameParser.parseTrackFilename($0.lastPathComponent)) }
             var usedIndices = Set<Int>()
 
@@ -233,21 +371,16 @@ enum LibraryScanner {
                 let target = drafts[i]
                 var matchedIdx: Int?
 
-                // 1. Match by exact parsed track number
                 if let targetNum = target.parsed.number {
                     matchedIdx = parsedOthers.indices.first { idx in
                         !usedIndices.contains(idx) && parsedOthers[idx].1.number == targetNum
                     }
                 }
-
-                // 2. Match by normalized title
                 if matchedIdx == nil && !target.parsed.normalizedKey.isEmpty {
                     matchedIdx = parsedOthers.indices.first { idx in
                         !usedIndices.contains(idx) && parsedOthers[idx].1.normalizedKey == target.parsed.normalizedKey
                     }
                 }
-
-                // 3. Match by positional index when counts match
                 if matchedIdx == nil && urls.count == drafts.count && !usedIndices.contains(i) {
                     matchedIdx = i
                 }
@@ -259,7 +392,7 @@ enum LibraryScanner {
             }
         }
 
-        // Build all VideoVariants with durations and match them to tracks!
+        // Match Subtitle Videos (.mp4) to tracks
         var allVideos: [VideoVariant] = []
         for videoURL in videoFiles {
             let info = FilenameParser.parseVideoInfo(fileName: videoURL.lastPathComponent)
@@ -272,7 +405,6 @@ enum LibraryScanner {
             )
             allVideos.append(variant)
 
-            // Score against every track to find best match (handles chapter01/chapter01_Japanese + 預告下期節目!)
             var bestTrackIndex: Int?
             var bestScore = 0
 
@@ -280,7 +412,6 @@ enum LibraryScanner {
                 let track = drafts[i]
                 var score = 0
 
-                // Signal 1: Title keyword overlap (e.g., `預告下期節目` in both audio and video!)
                 let trackKey = track.parsed.normalizedKey
                 if trackKey.count >= 2 && info.normalizedStem.count >= 2 {
                     if info.normalizedStem.contains(trackKey) || trackKey.contains(info.normalizedStem) {
@@ -288,7 +419,6 @@ enum LibraryScanner {
                     }
                 }
 
-                // Signal 2: Exact duration match (user noted audio & video lengths are identical!)
                 if track.duration > 1 && dur > 1 {
                     let diff = abs(track.duration - dur)
                     if diff <= 1.2 {
@@ -300,7 +430,6 @@ enum LibraryScanner {
                     }
                 }
 
-                // Signal 3: Track / chapter number match (e.g., track01 <-> chapter01)
                 if let vidNum = info.number {
                     if let trkNum = track.parsed.number, trkNum == vidNum {
                         score += 75
@@ -320,12 +449,75 @@ enum LibraryScanner {
             }
         }
 
-        // Sort each track's matched video variants (default first, then natural order)
+        // Match Timed Subtitles (.vtt / .srt / .lrc) & Track Scripts (.txt) to tracks!
+        let allSubtitles = harvested.subtitleItems.sorted { a, b in
+            if a.kind != b.kind {
+                return a.kind == .timed
+            }
+            if a.sourceLabel != b.sourceLabel {
+                if a.sourceLabel == "主資料夾" { return true }
+                if b.sourceLabel == "主資料夾" { return false }
+            }
+            return a.fileName.localizedStandardCompare(b.fileName) == .orderedAscending
+        }
+
+        for sub in allSubtitles {
+            let subStem = FilenameParser.stripMediaAndSubtitleExtensions(from: sub.fileName).lowercased()
+            let subParsed = FilenameParser.parseTrackFilename(sub.fileName)
+
+            var bestTrackIndex: Int?
+            var bestScore = 0
+
+            for i in drafts.indices {
+                let track = drafts[i]
+                var score = 0
+
+                // Signal 1: Exact filename stem match (e.g. `01-與APP上的「詩織小姐」碰面.wav.vtt` == `01-與APP上的「詩織小姐」碰面.wav`!)
+                if !subStem.isEmpty && subStem == track.rawStem {
+                    score += 200
+                }
+
+                // Signal 2: Normalized title match
+                let trackKey = track.parsed.normalizedKey
+                if trackKey.count >= 2 && subParsed.normalizedKey.count >= 2 {
+                    if subParsed.normalizedKey == trackKey {
+                        score += 140
+                    } else if subParsed.normalizedKey.contains(trackKey) || trackKey.contains(subParsed.normalizedKey) {
+                        score += 95
+                    }
+                }
+
+                // Signal 3: Track number match (e.g., `01-...` <-> `01-...`)
+                if let subNum = subParsed.number {
+                    if let trkNum = track.parsed.number, trkNum == subNum {
+                        score += 75
+                    } else if track.orderIndex == subNum {
+                        score += 35
+                    }
+                }
+
+                if score > bestScore {
+                    bestScore = score
+                    bestTrackIndex = i
+                }
+            }
+
+            if let targetIdx = bestTrackIndex, bestScore >= 70 {
+                drafts[targetIdx].subtitles.append(sub)
+            }
+        }
+
         let workID = workDir.standardizedFileURL.path
         let tracks: [TrackItem] = drafts.map { draft in
             let sortedVideos = draft.videos.sorted { a, b in
                 if a.variantKey == "default" && b.variantKey != "default" { return true }
                 if a.variantKey != "default" && b.variantKey == "default" { return false }
+                return a.fileName.localizedStandardCompare(b.fileName) == .orderedAscending
+            }
+            let sortedSubs = draft.subtitles.sorted { a, b in
+                if a.kind != b.kind { return a.kind == .timed }
+                if a.sourceLabel == "主資料夾" && b.sourceLabel != "主資料夾" { return true }
+                if a.sourceLabel != "主資料夾" && b.sourceLabel == "主資料夾" { return false }
                 return a.fileName.localizedStandardCompare(b.fileName) == .orderedAscending
             }
             return TrackItem(
@@ -335,19 +527,17 @@ enum LibraryScanner {
                 title: draft.parsed.title,
                 duration: draft.duration,
                 audioURLs: draft.audioURLs,
-                videoVariants: sortedVideos
+                videoVariants: sortedVideos,
+                subtitles: sortedSubs
             )
         }
 
-        // Detect Cover Image (560x420 DLsite cover art)
-        let coverURL = findCoverImage(directFiles: directFiles, fallbackFolders: imageSearchFolders)
+        let coverURL = pickBestCover(from: harvested.rootImageFiles) ?? pickBestCover(from: harvested.fallbackImageFiles)
 
-        // Preserve stable Date Added (newest added appears first on Home)
         let dateAdded: Date
         if let savedDate = existingDateMap[workID] {
             dateAdded = savedDate
         } else {
-            // Slightly stagger batch-imported items so their ordering is deterministic
             dateAdded = Date().addingTimeInterval(-Double(batchOffsetIndex) * 0.01)
         }
 
@@ -360,7 +550,8 @@ enum LibraryScanner {
             coverImageURL: coverURL,
             dateAdded: dateAdded,
             tracks: tracks,
-            allVideos: allVideos
+            allVideos: allVideos,
+            allSubtitles: allSubtitles
         )
     }
 
@@ -372,19 +563,16 @@ enum LibraryScanner {
         let parentDir = workDir.deletingLastPathComponent()
         let parentName = parentDir.lastPathComponent
 
-        // First priority: parent folder matches `[社團名]` or `［社團名］` or `【社團名】`
         if let bracketed = FilenameParser.extractBracketedCircle(from: parentName) {
             return bracketed
         }
 
-        // If user directly imported a `[社團名]` folder as the root
         if parentDir.standardizedFileURL.path == rootURL.standardizedFileURL.path {
             if let rootBracketed = FilenameParser.extractBracketedCircle(from: rootURL.lastPathComponent) {
                 return rootBracketed
             }
         }
 
-        // If parent folder is inside rootURL (i.e. Level 1 = Circle, Level 2 = Work) even without brackets
         let ignoredRootNames: Set<String> = ["Documents", "Works", "ASMR", "ASMRSleep", "Downloads", "iCloud Drive"]
         if parentDir.standardizedFileURL.path != rootURL.standardizedFileURL.path,
            !ignoredRootNames.contains(parentName),
@@ -393,87 +581,6 @@ enum LibraryScanner {
         }
 
         return "未分類社團"
-    }
-
-    private static func collectSECutFiles(in seFolder: URL, into buckets: inout [AudioSourceType: [URL]]) {
-        let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(
-            at: seFolder,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return
-        }
-
-        let valid = entries.filter { !isIgnoredEntry($0) }
-        let subdirs = valid.filter { isDirectory($0) }
-        let files = valid.filter { !isDirectory($0) }
-
-        var losslessFiles: [URL] = []
-        var lossyFiles: [URL] = []
-
-        for file in files {
-            let ext = file.pathExtension.lowercased()
-            if FilenameParser.losslessExtensions.contains(ext) {
-                losslessFiles.append(file)
-            } else if FilenameParser.lossyAudioExtensions.contains(ext) {
-                lossyFiles.append(file)
-            }
-        }
-
-        for sub in subdirs {
-            let cat = FilenameParser.classifySubfolder(name: sub.lastPathComponent)
-            let subAudio = collectFiles(in: sub, extensions: FilenameParser.allAudioExtensions, maxDepth: 1)
-            if cat == .flac {
-                losslessFiles.append(contentsOf: subAudio)
-            } else if cat == .mp3 {
-                lossyFiles.append(contentsOf: subAudio)
-            } else {
-                for f in subAudio {
-                    let ext = f.pathExtension.lowercased()
-                    if FilenameParser.losslessExtensions.contains(ext) {
-                        losslessFiles.append(f)
-                    } else {
-                        lossyFiles.append(f)
-                    }
-                }
-            }
-        }
-
-        if !losslessFiles.isEmpty && !lossyFiles.isEmpty {
-            buckets[.seCutFlac, default: []].append(contentsOf: losslessFiles)
-            buckets[.seCutMp3, default: []].append(contentsOf: lossyFiles)
-        } else if !losslessFiles.isEmpty {
-            buckets[.seCutFlac, default: []].append(contentsOf: losslessFiles)
-        } else if !lossyFiles.isEmpty {
-            buckets[.seCutMp3, default: []].append(contentsOf: lossyFiles)
-        }
-    }
-
-    private static func collectFiles(in folder: URL, extensions: Set<String>, maxDepth: Int) -> [URL] {
-        guard maxDepth >= 0 else { return [] }
-        let fm = FileManager.default
-        guard let entries = try? fm.contentsOfDirectory(
-            at: folder,
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) else {
-            return []
-        }
-
-        var collected: [URL] = []
-        for entry in entries where !isIgnoredEntry(entry) {
-            if isDirectory(entry) {
-                if maxDepth > 0 {
-                    collected.append(contentsOf: collectFiles(in: entry, extensions: extensions, maxDepth: maxDepth - 1))
-                }
-            } else {
-                if extensions.contains(entry.pathExtension.lowercased()) {
-                    collected.append(entry)
-                }
-            }
-        }
-        return collected
     }
 
     private static func sortMediaURLs(_ urls: [URL]) -> [URL] {
@@ -485,21 +592,6 @@ enum LibraryScanner {
             }
             return a.lastPathComponent.localizedStandardCompare(b.lastPathComponent) == .orderedAscending
         }
-    }
-
-    private static func findCoverImage(directFiles: [URL], fallbackFolders: [URL]) -> URL? {
-        let rootImages = directFiles.filter {
-            FilenameParser.imageExtensions.contains($0.pathExtension.lowercased())
-        }
-        if let best = pickBestCover(from: rootImages) {
-            return best
-        }
-
-        var subImages: [URL] = []
-        for folder in fallbackFolders {
-            subImages.append(contentsOf: collectFiles(in: folder, extensions: FilenameParser.imageExtensions, maxDepth: 1))
-        }
-        return pickBestCover(from: subImages)
     }
 
     private static func pickBestCover(from urls: [URL]) -> URL? {
@@ -522,7 +614,6 @@ enum LibraryScanner {
         if lower.contains("smp") || lower.contains("sample") {
             score -= 10
         }
-        // Favor 4:3 images (DLsite 560x420)
         if let img = UIImage(contentsOfFile: url.path) {
             let ratio = img.size.width / max(img.size.height, 1)
             if abs(ratio - (4.0 / 3.0)) < 0.08 {

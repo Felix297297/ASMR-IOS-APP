@@ -32,6 +32,14 @@ final class AudioVideoSyncEngine: ObservableObject {
     @Published private(set) var selectedVideoVariant: VideoVariant?
     @Published private(set) var preferredVideoVariantKey: String = "default"
 
+    /// Timed Subtitle (.vtt / .srt / .lrc) & Script (.txt 台本) viewer mode
+    @Published private(set) var isSubtitleModeEnabled: Bool = false
+    @Published private(set) var selectedSubtitle: SubtitleItem?
+    @Published private(set) var preferredSubtitleSourceLabel: String = "主資料夾"
+    @Published private(set) var subtitleCues: [SubtitleCue] = []
+    @Published private(set) var plainScriptText: String?
+    @Published private(set) var activeCueID: Int?
+
     /// Manual fine-tune offset in seconds stacked on top of automatic alignment (saved per work).
     @Published var videoSyncOffset: TimeInterval = 0
 
@@ -84,6 +92,14 @@ final class AudioVideoSyncEngine: ObservableObject {
             return true
         }
         return !work.allVideos.isEmpty
+    }
+
+    var hasCurrentTrackOrWorkSubtitles: Bool {
+        guard let work = currentWork else { return false }
+        if let track = currentTrack, !track.subtitles.isEmpty {
+            return true
+        }
+        return !work.allSubtitles.isEmpty
     }
 
     var libraryWorksProvider: (() -> [WorkItem])?
@@ -152,7 +168,8 @@ final class AudioVideoSyncEngine: ObservableObject {
             coverImageURL: coverURL,
             dateAdded: work.dateAdded,
             tracks: work.tracks,
-            allVideos: work.allVideos
+            allVideos: work.allVideos,
+            allSubtitles: work.allSubtitles
         )
         let palette = ArtworkColorCache.shared.palette(for: coverURL)
         ambientPalette = palette
@@ -189,6 +206,7 @@ final class AudioVideoSyncEngine: ObservableObject {
             isVideoModeEnabled = false
             stopAndClearVideo()
         }
+        refreshSubtitleSelection(for: track, in: work)
 
         loadCurrentAudioTrack(startTime: 0, shouldPlay: true, reloadVideoIfEnabled: true)
     }
@@ -262,6 +280,11 @@ final class AudioVideoSyncEngine: ObservableObject {
         duration = 0
         selectedVideoVariant = nil
         isVideoModeEnabled = false
+        selectedSubtitle = nil
+        isSubtitleModeEnabled = false
+        subtitleCues = []
+        plainScriptText = nil
+        activeCueID = nil
         MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
     }
 
@@ -276,6 +299,7 @@ final class AudioVideoSyncEngine: ObservableObject {
                 isVideoModeEnabled = false
                 stopAndClearVideo()
             }
+            refreshSubtitleSelection(for: nextItem, in: work)
             loadCurrentAudioTrack(startTime: 0, shouldPlay: true, reloadVideoIfEnabled: true)
         } else {
             if !userInitiated && sleepTimerMode == .endOfWork {
@@ -309,10 +333,19 @@ final class AudioVideoSyncEngine: ObservableObject {
                 isVideoModeEnabled = false
                 stopAndClearVideo()
             }
+            refreshSubtitleSelection(for: prevItem, in: work)
             loadCurrentAudioTrack(startTime: 0, shouldPlay: isPlaying, reloadVideoIfEnabled: true)
         } else {
             seek(to: 0)
         }
+    }
+
+    func skipForward(seconds: TimeInterval = 5.0) {
+        seek(to: currentAudioSeconds() + seconds)
+    }
+
+    func skipBackward(seconds: TimeInterval = 5.0) {
+        seek(to: currentAudioSeconds() - seconds)
     }
 
     func seek(to seconds: TimeInterval) {
@@ -624,6 +657,7 @@ final class AudioVideoSyncEngine: ObservableObject {
                 selectedVideoVariant = resolveDefaultVideoVariant(for: track) ?? work.allVideos.first
             }
             guard let targetVariant = selectedVideoVariant else { return }
+            isSubtitleModeEnabled = false
             isVideoModeEnabled = true
 
             // Make sure alignment uses this video as reference!
@@ -643,6 +677,7 @@ final class AudioVideoSyncEngine: ObservableObject {
         let variantChanged = (selectedVideoVariant?.id != variant.id)
         selectedVideoVariant = variant
         preferredVideoVariantKey = variant.variantKey
+        isSubtitleModeEnabled = false
         isVideoModeEnabled = true
 
         if variantChanged {
@@ -674,6 +709,103 @@ final class AudioVideoSyncEngine: ObservableObject {
         if isVideoModeEnabled && !isAppInBackground && videoPlayer.currentItem?.status == .readyToPlay {
             snapVideoToLiveAudio(playAfterSync: isPlaying)
         }
+    }
+
+    // MARK: - Timed Subtitles (.vtt / .srt / .lrc) & Script (.txt 台本) Controls
+
+    func toggleSubtitleMode() {
+        guard let track = currentTrack, let work = currentWork else { return }
+        if isSubtitleModeEnabled {
+            isSubtitleModeEnabled = false
+        } else {
+            if isVideoModeEnabled {
+                isVideoModeEnabled = false
+                videoPlayer.pause()
+            }
+            if selectedSubtitle == nil {
+                selectedSubtitle = resolveDefaultSubtitle(for: track, in: work)
+            }
+            guard let item = selectedSubtitle else { return }
+            isSubtitleModeEnabled = true
+            loadSubtitleContent(item)
+        }
+    }
+
+    func selectSubtitle(_ item: SubtitleItem) {
+        if isVideoModeEnabled {
+            isVideoModeEnabled = false
+            videoPlayer.pause()
+        }
+        selectedSubtitle = item
+        preferredSubtitleSourceLabel = item.sourceLabel
+        isSubtitleModeEnabled = true
+        loadSubtitleContent(item)
+    }
+
+    private func refreshSubtitleSelection(for track: TrackItem, in work: WorkItem) {
+        let picked = resolveDefaultSubtitle(for: track, in: work)
+        selectedSubtitle = picked
+        if let picked {
+            if isSubtitleModeEnabled {
+                loadSubtitleContent(picked)
+            } else {
+                subtitleCues = []
+                plainScriptText = nil
+                activeCueID = nil
+            }
+        } else {
+            isSubtitleModeEnabled = false
+            subtitleCues = []
+            plainScriptText = nil
+            activeCueID = nil
+        }
+    }
+
+    private func resolveDefaultSubtitle(for track: TrackItem, in work: WorkItem) -> SubtitleItem? {
+        if !track.subtitles.isEmpty {
+            if let match = track.subtitles.first(where: { $0.sourceLabel == preferredSubtitleSourceLabel }) {
+                return match
+            }
+            return track.subtitles.first
+        }
+        if !work.allSubtitles.isEmpty {
+            if let match = work.allSubtitles.first(where: { $0.sourceLabel == preferredSubtitleSourceLabel }) {
+                return match
+            }
+            return work.allSubtitles.first
+        }
+        return nil
+    }
+
+    private func loadSubtitleContent(_ item: SubtitleItem) {
+        let targetID = item.id
+        Task { [weak self] in
+            let parsed = await Task.detached(priority: .userInitiated) {
+                SubtitleParser.load(from: item)
+            }.value
+            guard let self, self.selectedSubtitle?.id == targetID else { return }
+            switch parsed {
+            case .timed(let cues):
+                self.subtitleCues = cues
+                self.plainScriptText = nil
+                let refSecs = self.currentReferenceSeconds()
+                if let idx = SubtitleParser.activeCueIndex(in: cues, at: refSecs) {
+                    self.activeCueID = cues[idx].id
+                } else {
+                    self.activeCueID = nil
+                }
+            case .plainText(let text):
+                self.subtitleCues = []
+                self.plainScriptText = text
+                self.activeCueID = nil
+            }
+        }
+    }
+
+    func seekToSubtitleCue(_ cue: SubtitleCue) {
+        let mapping = trackAlignments[activeAudioSource] ?? .identity
+        let audioTarget = mapping.targetTime(fromReference: cue.startTime)
+        seek(to: audioTarget)
     }
 
     // MARK: - Sleep Timer
@@ -989,6 +1121,21 @@ final class AudioVideoSyncEngine: ObservableObject {
                     let durSecs = CMTimeGetSeconds(itemDur)
                     if durSecs.isFinite && durSecs > 0 && abs(durSecs - self.duration) > 0.5 {
                         self.duration = durSecs
+                    }
+                }
+
+                // Update active synced subtitle cue highlight (.vtt / .srt / .lrc)
+                if self.isSubtitleModeEnabled && !self.subtitleCues.isEmpty && audioSecs.isFinite {
+                    let mapping = self.trackAlignments[self.activeAudioSource] ?? .identity
+                    let refSecs = mapping.referenceTime(fromTarget: audioSecs)
+                    let newCueID: Int?
+                    if let idx = SubtitleParser.activeCueIndex(in: self.subtitleCues, at: refSecs) {
+                        newCueID = self.subtitleCues[idx].id
+                    } else {
+                        newCueID = nil
+                    }
+                    if self.activeCueID != newCueID {
+                        self.activeCueID = newCueID
                     }
                 }
 

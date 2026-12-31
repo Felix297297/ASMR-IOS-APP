@@ -3,14 +3,19 @@ import SwiftUI
 enum AppRoute: Hashable {
     case work(WorkItem)
     case circle(CircleGroup)
+    case tag(String)
+    case voiceActor(String)
+    case playlist(UUID, String)
 }
 
 struct ContentView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var engine: AudioVideoSyncEngine
 
-    @State private var selectedTab: HomeTab = .works
+    @State private var selectedSection: AppSection = .library
     @State private var navigationPath: [AppRoute] = []
+    @State private var showSideDrawer: Bool = false
+    @State private var showSleepTimerSheet: Bool = false
     @State private var showFolderPicker: Bool = false
     @State private var showFolderManager: Bool = false
     @State private var showFullPlayer: Bool = false
@@ -19,16 +24,32 @@ struct ContentView: View {
         ZStack(alignment: .bottom) {
             NavigationStack(path: $navigationPath) {
                 VStack(spacing: 0) {
-                    // Top Bar: Search + Day/Night Mode Toggle + Add Folder Button
+                    // Top Bar: Search Field + Add Folder + Top-Right Hamburger Menu (`≡`)
                     topSearchAndControlsBar
 
-                    // Page Selector directly below Search ("選頁面喺搜尋下方")
-                    pageSelectorBar
+                    // Subtle section heading when browsing a non-default section from the drawer
+                    if selectedSection != .library {
+                        HStack(spacing: 8) {
+                            Image(systemName: selectedSection.iconName)
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(Color.accentColor)
+                            Text(selectedSection.rawValue)
+                                .font(.headline.weight(.bold))
+                            Spacer()
+                            Button("返回媒體庫") {
+                                selectedSection = .library
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                    }
 
-                    // Main Content (Works Grid OR Circles Hierarchy)
+                    // Active Section Content
                     Group {
-                        switch selectedTab {
-                        case .works:
+                        switch selectedSection {
+                        case .library:
                             WorksGridView(
                                 onSelectWork: { work in
                                     navigationPath.append(.work(work))
@@ -37,6 +58,16 @@ struct ContentView: View {
                                     showFolderPicker = true
                                 }
                             )
+
+                        case .favorites:
+                            FavoritesGridView { work in
+                                navigationPath.append(.work(work))
+                            }
+
+                        case .playlists:
+                            PlaylistsView { playlist in
+                                navigationPath.append(.playlist(playlist.id, playlist.name))
+                            }
 
                         case .circles:
                             CirclesView(
@@ -47,6 +78,22 @@ struct ContentView: View {
                                     showFolderPicker = true
                                 }
                             )
+
+                        case .tags:
+                            NamedGroupListView(
+                                kind: .tag,
+                                groups: library.filteredTagGroups
+                            ) { group in
+                                navigationPath.append(.tag(group.name))
+                            }
+
+                        case .voiceActors:
+                            NamedGroupListView(
+                                kind: .voiceActor,
+                                groups: library.filteredVoiceActorGroups
+                            ) { group in
+                                navigationPath.append(.voiceActor(group.name))
+                            }
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -56,10 +103,33 @@ struct ContentView: View {
                 .navigationDestination(for: AppRoute.self) { route in
                     switch route {
                     case .work(let work):
-                        WorkDetailView(work: work)
+                        WorkDetailView(
+                            work: work,
+                            onTapTag: { tag in
+                                navigationPath.append(.tag(tag))
+                            },
+                            onTapVoiceActor: { va in
+                                navigationPath.append(.voiceActor(va))
+                            }
+                        )
 
                     case .circle(let circle):
                         CircleDetailView(circle: circle) { selectedWork in
+                            navigationPath.append(.work(selectedWork))
+                        }
+
+                    case .tag(let tagName):
+                        NamedGroupDetailView(kind: .tag, groupName: tagName) { selectedWork in
+                            navigationPath.append(.work(selectedWork))
+                        }
+
+                    case .voiceActor(let vaName):
+                        NamedGroupDetailView(kind: .voiceActor, groupName: vaName) { selectedWork in
+                            navigationPath.append(.work(selectedWork))
+                        }
+
+                    case .playlist(let id, let name):
+                        PlaylistDetailView(playlistID: id, fallbackName: name) { selectedWork in
                             navigationPath.append(.work(selectedWork))
                         }
                     }
@@ -67,12 +137,30 @@ struct ContentView: View {
             }
 
             // Floating Liquid-Glass Mini-Player Bar (Image 2 style)
-            if engine.currentWork != nil {
+            if engine.currentWork != nil && !showSideDrawer {
                 MiniPlayerBar {
                     showFullPlayer = true
                 }
                 .padding(.bottom, 8)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            // Top-Right Slide-Over Side Drawer (Image 2 style!)
+            if showSideDrawer {
+                SideDrawerView(
+                    selectedSection: $selectedSection,
+                    isPresented: $showSideDrawer,
+                    onOpenSleepTimer: {
+                        showSleepTimerSheet = true
+                    },
+                    onAddFolder: {
+                        showFolderPicker = true
+                    },
+                    onOpenFolderManager: {
+                        showFolderManager = true
+                    }
+                )
+                .zIndex(10)
             }
         }
         .preferredColorScheme(.dark)
@@ -92,6 +180,10 @@ struct ContentView: View {
                 }
             )
             .environmentObject(library)
+        }
+        .sheet(isPresented: $showSleepTimerSheet) {
+            SleepTimerSheetView()
+                .environmentObject(engine)
         }
         .sheet(isPresented: $showFullPlayer) {
             FullPlayerView()
@@ -117,17 +209,17 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Top Search Bar + Theme Toggle + Add Folder Button
+    // MARK: - Top Search Bar + Add Folder + Top-Right Three-Line Menu (`≡`)
 
     private var topSearchAndControlsBar: some View {
         HStack(spacing: 10) {
-            // Search Field (very top)
+            // Search Field (searches works, circles, tracks, tags, and voice actors!)
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass")
                     .font(.subheadline)
                     .foregroundStyle(.secondary)
 
-                TextField("搜尋作品、社團或音軌…", text: $library.searchText)
+                TextField("搜尋作品、社團、標籤、聲優…", text: $library.searchText)
                     .font(.subheadline)
                     .textInputAutocapitalization(.never)
                     .disableAutocorrection(true)
@@ -150,27 +242,9 @@ struct ContentView: View {
                     .fill(Color(uiColor: .secondarySystemBackground))
             )
 
-            // Add Folder Button ("新增資料夾嘅掣") with menu for managing folders & rescanning
-            Menu {
-                Button {
-                    showFolderPicker = true
-                } label: {
-                    Label("新增資料夾", systemImage: "folder.badge.plus")
-                }
-
-                Button {
-                    showFolderManager = true
-                } label: {
-                    Label("管理已加入資料夾 (\(library.importedFolders.count))", systemImage: "folder.fill.badge.gearshape")
-                }
-
-                Button {
-                    Task {
-                        await library.rescanLibrary()
-                    }
-                } label: {
-                    Label("重新掃描媒體庫", systemImage: "arrow.clockwise")
-                }
+            // Quick Add Folder button
+            Button {
+                showFolderPicker = true
             } label: {
                 ZStack {
                     if library.isScanning {
@@ -187,26 +261,30 @@ struct ContentView: View {
                     RoundedRectangle(cornerRadius: 11, style: .continuous)
                         .fill(Color(uiColor: .secondarySystemBackground))
                 )
-            } primaryAction: {
-                showFolderPicker = true
             }
+            .buttonStyle(.plain)
             .accessibilityLabel("新增資料夾")
+
+            // Top-Right Three-Lines Hamburger Menu Button (`≡`) -> opens Image 2 Side Drawer!
+            Button {
+                withAnimation(.easeInOut(duration: 0.24)) {
+                    showSideDrawer = true
+                }
+            } label: {
+                Image(systemName: "line.3.horizontal")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .frame(width: 38, height: 38)
+                    .background(
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(Color(uiColor: .secondarySystemBackground))
+                    )
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("選單")
         }
         .padding(.horizontal, 16)
         .padding(.top, 10)
-        .padding(.bottom, 10)
-    }
-
-    // MARK: - Page Selector directly below Search ("選頁面喺搜尋下方")
-
-    private var pageSelectorBar: some View {
-        Picker("頁面", selection: $selectedTab) {
-            ForEach(HomeTab.allCases) { tab in
-                Text(tab.rawValue).tag(tab)
-            }
-        }
-        .pickerStyle(.segmented)
-        .padding(.horizontal, 16)
         .padding(.bottom, 10)
     }
 }
