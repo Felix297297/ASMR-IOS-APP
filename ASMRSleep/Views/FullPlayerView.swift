@@ -207,7 +207,7 @@ struct FullPlayerView: View {
                         .transition(.opacity.combined(with: .scale(scale: 0.9)))
                     }
 
-                    if engine.isLoadingMedia || engine.isLoadingVideo {
+                    if engine.isLoadingMedia {
                         ProgressView()
                             .tint(.white)
                             .padding(12)
@@ -397,7 +397,7 @@ struct FullPlayerView: View {
                     Button {
                         showVideoVariantSheet = true
                     } label: {
-                        Label("字幕影片與同步設定", systemImage: "film.stack")
+                        Label("選擇字幕影片", systemImage: "film.stack")
                     }
                 }
 
@@ -406,22 +406,6 @@ struct FullPlayerView: View {
                         showSubtitlePickerSheet = true
                     } label: {
                         Label("選擇字幕 / 台本", systemImage: "captions.bubble")
-                    }
-                }
-
-                if let sources = engine.currentTrack?.availableAudioSources, sources.count > 1 {
-                    Section("音質 / 音軌來源") {
-                        ForEach(sources) { source in
-                            Button {
-                                engine.selectAudioSource(source)
-                            } label: {
-                                if engine.activeAudioSource == source {
-                                    Label(source.displayName, systemImage: "checkmark")
-                                } else {
-                                    Text(source.displayName)
-                                }
-                            }
-                        }
                     }
                 }
             } label: {
@@ -861,58 +845,6 @@ struct FullPlayerView: View {
                 }
 
                 if engine.isVideoModeEnabled {
-                    Section {
-                        VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                Text("自動波形對齊 (\(engine.activeAudioSource.shortBadge))")
-                                    .font(.subheadline.weight(.medium))
-                                Spacer()
-                                if engine.isAligningTracks {
-                                    ProgressView()
-                                        .scaleEffect(0.75)
-                                } else {
-                                    Text(String(format: "%+.2f 秒", engine.currentAutoAlignment.offset))
-                                        .font(.subheadline.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-
-                            HStack {
-                                Text("手動音畫微調")
-                                    .font(.subheadline.weight(.medium))
-                                Spacer()
-                                Text(String(format: "%+.2f 秒", engine.videoSyncOffset))
-                                    .font(.subheadline.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-
-                            HStack(spacing: 6) {
-                                Button("-0.1s") { engine.adjustVideoSyncOffset(by: -0.10) }
-                                Button("-0.05s") { engine.adjustVideoSyncOffset(by: -0.05) }
-                                Button("歸零") { engine.setVideoSyncOffset(0) }
-                                Button("+0.05s") { engine.adjustVideoSyncOffset(by: 0.05) }
-                                Button("+0.1s") { engine.adjustVideoSyncOffset(by: 0.10) }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                            .font(.caption2.monospacedDigit())
-
-                            Button {
-                                engine.alignCurrentTrackSources(forceRecompute: true)
-                            } label: {
-                                Label("重新自動對齊所有音軌 (MP3 / FLAC / SEcut)", systemImage: "arrow.triangle.2.circlepath")
-                                    .font(.caption)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-
-                            Text("系統會自動用人聲波形將 MP3、FLAC、SEcut 全數對齊到字幕影片，切換音質時自動平滑淡入淡出無縫銜接。")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 4)
-                    }
-
                     Section {
                         Button(role: .destructive) {
                             engine.toggleVideoMode()
