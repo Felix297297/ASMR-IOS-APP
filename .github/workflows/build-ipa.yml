@@ -31,6 +31,8 @@ jobs:
 
       - name: Build iOS App (Unsigned)
         run: |
+          mkdir -p build
+          set +e
           xcodebuild \
             -project ASMRSleep.xcodeproj \
             -scheme ASMRSleep \
@@ -42,7 +44,16 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
             AD_HOC_CODE_SIGNING_ALLOWED=NO \
-            clean build
+            clean build > build/xcodebuild.log 2>&1
+          EXIT_CODE=$?
+          set -e
+          if [ $EXIT_CODE -ne 0 ]; then
+            grep -E "error:|fatal error:" build/xcodebuild.log | head -n 30 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            tail -n 120 build/xcodebuild.log
+            exit $EXIT_CODE
+          fi
 
       - name: Package IPA
         run: |
