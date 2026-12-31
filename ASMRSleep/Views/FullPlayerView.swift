@@ -846,6 +846,15 @@ struct FullPlayerView: View {
 
                 if engine.isVideoModeEnabled {
                     Section {
+                        HStack {
+                            Text("自動對齊偏移 (\(engine.activeAudioSource.shortBadge))")
+                                .font(.subheadline)
+                            Spacer()
+                            Text(String(format: "%+.2f 秒", engine.currentVideoOffsetSeconds))
+                                .font(.subheadline.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+
                         Button(role: .destructive) {
                             engine.toggleVideoMode()
                             showVideoVariantSheet = false

@@ -92,6 +92,8 @@ final class AudioVideoSyncEngine: ObservableObject {
     private var loadGeneration: Int = 0
     /// The video variant ID currently muxed inside `player.currentItem` (allows 0ms instant Video <-> Cover toggle!)
     private var muxedVideoVariantID: String?
+    /// Exact constant offset (`videoTime - audioTime`) currently baked into the active `AVMutableComposition`
+    @Published private(set) var currentVideoOffsetSeconds: TimeInterval = 0
     /// Tracks whether the currently loaded FLAC item is already backed by a sample-exact ALAC cache file
     private var isCurrentItemUsingAlacCache: Bool = false
     private var currentRawAudioURL: URL?
@@ -331,10 +333,17 @@ final class AudioVideoSyncEngine: ObservableObject {
         preferredAudioSource = source
         guard activeAudioSource != source else { return }
 
+        let oldSourceURL = currentRawAudioURL ?? track.audioURLs[activeAudioSource]
         let resumeTime = currentPlaybackSeconds()
         let wasPlaying = isPlaying
         activeAudioSource = source
-        loadCurrentTrack(startTime: resumeTime, shouldPlay: wasPlaying, isTrackChange: false, isFormatSwitch: true)
+        loadCurrentTrack(
+            startTime: resumeTime,
+            shouldPlay: wasPlaying,
+            isTrackChange: false,
+            isFormatSwitch: true,
+            previousAudioURLForFormatSwitch: oldSourceURL
+        )
     }
 
     // MARK: - Subtitle Video Controls (0ms Instant Toggle Without Ever Blacking Out!)
@@ -535,9 +544,15 @@ final class AudioVideoSyncEngine: ObservableObject {
             }
     }
 
-    // MARK: - Instant Non-Blocking Single-Clock AVMutableComposition Loader
+    // MARK: - Instant Non-Blocking Single-Clock AVMutableComposition Loader (With Exact Intro/SEcut Offset!)
 
-    private func loadCurrentTrack(startTime: TimeInterval, shouldPlay: Bool, isTrackChange: Bool, isFormatSwitch: Bool) {
+    private func loadCurrentTrack(
+        startTime: TimeInterval,
+        shouldPlay: Bool,
+        isTrackChange: Bool,
+        isFormatSwitch: Bool,
+        previousAudioURLForFormatSwitch: URL? = nil
+    ) {
         guard let track = currentTrack else { return }
         guard let resolved = track.resolvedAudio(preferred: preferredAudioSource) else { return }
 
@@ -551,6 +566,7 @@ final class AudioVideoSyncEngine: ObservableObject {
             player.pause()
             player.replaceCurrentItem(with: nil)
             muxedVideoVariantID = nil
+            currentVideoOffsetSeconds = 0
             currentTime = 0
             duration = track.duration
         }
@@ -567,8 +583,7 @@ final class AudioVideoSyncEngine: ObservableObject {
         Task { [weak self] in
             guard let self else { return }
 
-            // 1. Instant non-blocking check: if this .flac already has a cached lossless ALAC .m4a, use it immediately!
-            //    Otherwise start playback IMMEDIATELY on rawAudioURL (0.05s, ZERO hang!) and build ALAC quietly in background.
+            // 1. Instant non-blocking ALAC lookup: if already cached use immediately; else start on rawAudioURL now!
             let cachedAlac = await LosslessAlacCache.shared.cachedURLIfReady(for: rawAudioURL)
             guard self.loadGeneration == generation else { return }
 
@@ -576,16 +591,38 @@ final class AudioVideoSyncEngine: ObservableObject {
             let usingAlac = (cachedAlac != nil)
 
             if !usingAlac && rawAudioURL.pathExtension.lowercased() == "flac" {
-                // Single-track cancellable background indexing so subsequent seeks on this FLAC are 100% sample-exact!
                 await LosslessAlacCache.shared.prepareSingleTrackInBackground(for: rawAudioURL)
             } else {
                 await LosslessAlacCache.shared.cancelActiveConversion()
             }
 
-            // 2. Build proven v1.0.0 single-clock AVMutableComposition (`start: .zero`)
+            // 2. Measure exact constant start-time difference `delta = videoTime - audioTime` using 0..105s sequential prefix!
+            //    Handles MP4 intro title cards (+9.55s on track01, +6.57s on track05) AND SEcut leading-SE trims (+16.03s)!
+            var videoDelta: TimeInterval = 0
+            if let videoURL = activeVideo?.url {
+                videoDelta = await PrefixOffsetAligner.shared.computeOffset(
+                    baseURL: rawAudioURL,
+                    targetURL: videoURL
+                )
+                guard self.loadGeneration == generation else { return }
+            }
+
+            // If switching between formats (e.g. MP3 <-> SEcut which differ by -6.45s or -8.35s!),
+            // compute the exact syllable-level timestamp shift between oldAudio and newAudio!
+            var formatShift: TimeInterval = 0
+            if isFormatSwitch, let oldURL = previousAudioURLForFormatSwitch {
+                formatShift = await PrefixOffsetAligner.shared.computeOffset(
+                    baseURL: oldURL,
+                    targetURL: rawAudioURL
+                )
+                guard self.loadGeneration == generation else { return }
+            }
+
+            // 3. Build single-clock AVMutableComposition with the exact measured videoDelta baked right into the timeline!
             let built = await Self.buildSingleClockItem(
                 audioURL: playableAudioURL,
-                videoURL: activeVideo?.url
+                videoURL: activeVideo?.url,
+                videoOffsetSeconds: videoDelta
             )
             guard self.loadGeneration == generation else { return }
 
@@ -593,14 +630,16 @@ final class AudioVideoSyncEngine: ObservableObject {
             self.isSwitchingAudioFormat = false
             self.activateAudioSession()
 
-            // Preserve live playback timestamp for seamless mid-track format/video switches
-            let effectiveStart: TimeInterval
+            // Preserve live playback timestamp + formatShift for seamless MP3 <-> FLAC <-> SEcut switching
+            let baseStart: TimeInterval
             if !isTrackChange && isFormatSwitch && self.isPlaying && self.player.currentItem != nil {
                 let live = self.currentPlaybackSeconds()
-                effectiveStart = live > 0.05 ? live : startTime
+                baseStart = live > 0.05 ? live : startTime
             } else {
-                effectiveStart = startTime
+                baseStart = startTime
             }
+            let effectiveDur = built.duration > 0 ? built.duration : track.duration
+            let effectiveStart = min(max(0, baseStart + formatShift), max(effectiveDur - 0.1, 0))
 
             if let endObs = self.itemEndObserver {
                 NotificationCenter.default.removeObserver(endObs)
@@ -609,7 +648,8 @@ final class AudioVideoSyncEngine: ObservableObject {
 
             self.isCurrentItemUsingAlacCache = usingAlac
             self.muxedVideoVariantID = built.didMuxVideo ? activeVideo?.id : nil
-            self.duration = built.duration > 0 ? built.duration : track.duration
+            self.currentVideoOffsetSeconds = built.didMuxVideo ? videoDelta : 0
+            self.duration = effectiveDur
             self.currentTime = effectiveStart
 
             self.player.replaceCurrentItem(with: built.item)
@@ -645,11 +685,15 @@ final class AudioVideoSyncEngine: ObservableObject {
         let didMuxVideo: Bool
     }
 
-    /// Uses the proven v1.0.0 `CMTimeRange(start: .zero, duration: ...)` single-clock AVMutableComposition
-    /// so MP3, SEcut, WAV, ALAC, and MP4 share the exact same hardware clock with 0ms start offset!
-    private static func buildSingleClockItem(audioURL: URL, videoURL: URL?) async -> BuiltPlayerItem {
-        // Keep precise timing TRUE for MP3 / M4A (ALAC) / WAV so seeking is 100% exact;
-        // set FALSE only for raw .flac so 30-minute 500MB FLAC files open instantaneously (< 15ms) instead of scanning disk!
+    /// Combines the high-res audio track (`0 ... audioDur`) with the muted MP4 video shifted by `videoOffsetSeconds`
+    /// (`videoTime = audioTime + videoOffsetSeconds`) into ONE single-clock `AVMutableComposition`!
+    /// - If `videoOffsetSeconds > 0` (e.g. +9.55s MP4 intro or +16.03s SEcut): starts video at `videoOffsetSeconds` -> `at: .zero`.
+    /// - If `videoOffsetSeconds < 0`: inserts video from `.zero` -> `at: abs(videoOffsetSeconds)`.
+    private static func buildSingleClockItem(
+        audioURL: URL,
+        videoURL: URL?,
+        videoOffsetSeconds: TimeInterval
+    ) async -> BuiltPlayerItem {
         let isRawFlac = (audioURL.pathExtension.lowercased() == "flac")
         let audioAsset = AVURLAsset(url: audioURL, options: [AVURLAssetPreferPreciseDurationAndTimingKey: !isRawFlac])
         let audioDurationCM = (try? await audioAsset.load(.duration)) ?? .zero
@@ -677,11 +721,27 @@ final class AudioVideoSyncEngine: ObservableObject {
             let audioRange = CMTimeRange(start: .zero, duration: audioDurationCM)
             try compAudio.insertTimeRange(audioRange, of: sourceAudio, at: .zero)
 
-            let videoInsertDuration = (videoDurationCM > audioDurationCM && audioDurationCM > .zero)
-                ? audioDurationCM
-                : videoDurationCM
-            let videoRange = CMTimeRange(start: .zero, duration: videoInsertDuration)
-            try compVideo.insertTimeRange(videoRange, of: sourceVideo, at: .zero)
+            let videoDurSecs = CMTimeGetSeconds(videoDurationCM).isFinite ? CMTimeGetSeconds(videoDurationCM) : 0
+
+            if videoOffsetSeconds >= 0 {
+                let startSec = min(videoOffsetSeconds, max(0, videoDurSecs - 0.1))
+                let availableVideoSecs = max(0, videoDurSecs - startSec)
+                let insertDurSecs = (audioDurationSecs > 0) ? min(availableVideoSecs, audioDurationSecs) : availableVideoSecs
+                if insertDurSecs > 0.05 {
+                    let vStart = CMTime(seconds: startSec, preferredTimescale: 600)
+                    let vDur = CMTime(seconds: insertDurSecs, preferredTimescale: 600)
+                    try compVideo.insertTimeRange(CMTimeRange(start: vStart, duration: vDur), of: sourceVideo, at: .zero)
+                }
+            } else {
+                let delaySec = min(-videoOffsetSeconds, max(0, audioDurationSecs - 0.1))
+                let availableAudioSecs = max(0, audioDurationSecs - delaySec)
+                let insertDurSecs = (audioDurationSecs > 0) ? min(videoDurSecs, availableAudioSecs) : videoDurSecs
+                if insertDurSecs > 0.05 {
+                    let vAt = CMTime(seconds: delaySec, preferredTimescale: 600)
+                    let vDur = CMTime(seconds: insertDurSecs, preferredTimescale: 600)
+                    try compVideo.insertTimeRange(CMTimeRange(start: .zero, duration: vDur), of: sourceVideo, at: vAt)
+                }
+            }
 
             let transform = try await sourceVideo.load(.preferredTransform)
             compVideo.preferredTransform = transform
