@@ -25,6 +25,16 @@ struct RemoteDownloadProgress: Sendable {
     }
 }
 
+enum OfflineWorkCacheStatus: Equatable {
+    case notCached
+    case cachedAudioOnly
+    case cachedComplete
+
+    var isCached: Bool {
+        self != .notCached
+    }
+}
+
 /// Observable MainActor facade for UI views (cache usage meter, offline-pinned works, active work offline download progress).
 @MainActor
 final class RemoteCacheObserver: ObservableObject {
@@ -44,6 +54,7 @@ final class RemoteCacheObserver: ObservableObject {
     }
 
     @Published private(set) var pinnedWorkIDs: Set<String> = []
+    @Published private(set) var pinnedWorkFilesSnapshot: [String: Set<String>] = [:]
     @Published private(set) var downloadingWorkID: String?
     @Published private(set) var downloadingWorkProgress: Double = 0
     @Published private(set) var downloadingWorkStatus: String?
@@ -69,16 +80,36 @@ final class RemoteCacheObserver: ObservableObject {
     func refreshStats() async {
         let media = await RemoteMediaCache.shared.currentMediaCacheBytes()
         let covers = await RemoteMediaCache.shared.currentCoverCacheBytes()
-        let pinned = await RemoteMediaCache.shared.currentPinnedWorkIDs()
+        let pinnedMap = await RemoteMediaCache.shared.currentValidPinnedMap()
         let alac = await LosslessAlacCache.shared.currentCacheBytes()
         mediaCacheBytes = media
         coverCacheBytes = covers
         alacCacheBytes = alac
-        pinnedWorkIDs = pinned
+        pinnedWorkFilesSnapshot = pinnedMap
+        pinnedWorkIDs = Set(pinnedMap.keys)
     }
 
     func isWorkPinnedOffline(_ workID: String) -> Bool {
         pinnedWorkIDs.contains(workID)
+    }
+
+    /// Returns exact offline cache state for a remote work so already-cached works cannot be redundantly re-cached!
+    func offlineCacheStatus(for work: WorkItem, preferredAudio: AudioSourceType) -> OfflineWorkCacheStatus {
+        guard work.isRemote else { return .cachedComplete }
+        guard pinnedWorkIDs.contains(work.id) else { return .notCached }
+
+        // Verify all required audio files exist on disk
+        let audioURLs: [URL] = work.tracks.compactMap { $0.resolvedAudio(preferred: preferredAudio)?.url }.filter { $0.isRemoteASMRURL }
+        guard !audioURLs.isEmpty else { return .notCached }
+        let allAudioCached = audioURLs.allSatisfy { RemoteMediaCache.cachedMediaFileURLSync(for: $0) != nil }
+        guard allAudioCached else { return .notCached }
+
+        let videoURLs: [URL] = work.tracks.flatMap { $0.videoVariants.map(\.url) }.filter { $0.isRemoteASMRURL }
+        if videoURLs.isEmpty {
+            return .cachedComplete
+        }
+        let allVideosCached = videoURLs.allSatisfy { RemoteMediaCache.cachedMediaFileURLSync(for: $0) != nil }
+        return allVideosCached ? .cachedComplete : .cachedAudioOnly
     }
 
     func clearAllMediaAndAlacCache() async {
@@ -101,13 +132,21 @@ final class RemoteCacheObserver: ObservableObject {
         downloadingWorkStatus = nil
     }
 
-    /// Downloads an entire remote work's tracks (+ subtitles, optionally subtitle videos) for offline playback
-    /// and pins its cached files so automatic rolling eviction never deletes them.
+    /// Downloads a remote work's tracks (+ subtitles, optionally subtitle videos) for offline playback,
+    /// skipping already-cached files and incrementally pinning each file so rolling eviction never deletes them mid-download!
     func startOfflineDownload(
         for work: WorkItem,
         preferredAudio: AudioSourceType,
         includeVideos: Bool
     ) {
+        let currentStatus = offlineCacheStatus(for: work, preferredAudio: preferredAudio)
+        if currentStatus == .cachedComplete {
+            return
+        }
+        if currentStatus == .cachedAudioOnly && !includeVideos {
+            return
+        }
+
         cancelOfflineWorkDownload()
         downloadingWorkID = work.id
         downloadingWorkProgress = 0
@@ -144,9 +183,10 @@ final class RemoteCacheObserver: ObservableObject {
 
         let totalCount = max(urlsToFetch.count, 1)
         let workID = work.id
+        let allProtected = urlsToFetch
 
         offlineWorkTask = Task { [weak self] in
-            var cachedFileNames = Set<String>()
+            var cachedFileNames = await RemoteMediaCache.shared.pinnedFiles(for: workID)
             var completed = 0
 
             for url in urlsToFetch {
@@ -157,48 +197,50 @@ final class RemoteCacheObserver: ObservableObject {
                 if isImage {
                     _ = await RemoteMediaCache.shared.resolveCoverFileURL(for: url)
                 } else {
-                    do {
-                        let baseIndex = completed
-                        let localURL = try await RemoteMediaCache.shared.resolveMediaFileURL(
-                            for: url,
-                            protectedURLs: [],
-                            onProgress: { prog in
-                                let fileFrac = prog.fraction ?? 0
-                                let overall = (Double(baseIndex) + fileFrac) / Double(totalCount)
-                                Task { @MainActor in
-                                    guard let self, self.downloadingWorkID == workID else { return }
-                                    self.downloadingWorkProgress = overall
-                                    self.downloadingWorkStatus = "快取離線中 (\(baseIndex + 1)/\(totalCount)) · \(Int(overall * 100))%"
+                    // Instant skip if already cached on disk!
+                    if let existingLocal = RemoteMediaCache.cachedMediaFileURLSync(for: url) {
+                        cachedFileNames.insert(existingLocal.lastPathComponent)
+                        await RemoteMediaCache.shared.markWorkPinned(workID: workID, fileNames: cachedFileNames)
+                    } else {
+                        do {
+                            let baseIndex = completed
+                            let localURL = try await RemoteMediaCache.shared.resolveMediaFileURL(
+                                for: url,
+                                protectedURLs: allProtected,
+                                skipAutoEviction: true,
+                                onProgress: { prog in
+                                    let fileFrac = prog.fraction ?? 0
+                                    let overall = (Double(baseIndex) + fileFrac) / Double(totalCount)
+                                    Task { @MainActor in
+                                        let obs = RemoteCacheObserver.shared
+                                        guard obs.downloadingWorkID == workID else { return }
+                                        obs.downloadingWorkProgress = overall
+                                        obs.downloadingWorkStatus = "快取離線中 (\(baseIndex + 1)/\(totalCount)) · \(Int(overall * 100))%"
+                                    }
                                 }
-                            }
-                        )
-                        cachedFileNames.insert(localURL.lastPathComponent)
-                    } catch {
-                        if Task.isCancelled { break }
-                        await MainActor.run {
+                            )
+                            cachedFileNames.insert(localURL.lastPathComponent)
+                            // Pin incrementally after each file so nothing downloaded so far can ever be evicted!
+                            await RemoteMediaCache.shared.markWorkPinned(workID: workID, fileNames: cachedFileNames)
+                        } catch {
+                            if Task.isCancelled { break }
                             self?.downloadingWorkStatus = "下載中斷：\(error.localizedDescription)"
+                            try? await Task.sleep(nanoseconds: 1_500_000_000)
+                            break
                         }
-                        try? await Task.sleep(nanoseconds: 1_500_000_000)
-                        break
                     }
                 }
                 completed += 1
-                await MainActor.run {
-                    guard let self, self.downloadingWorkID == workID else { return }
-                    self.downloadingWorkProgress = Double(completed) / Double(totalCount)
+                if self?.downloadingWorkID == workID {
+                    self?.downloadingWorkProgress = Double(completed) / Double(totalCount)
                 }
             }
 
-            if !Task.isCancelled && completed == urlsToFetch.count {
-                await RemoteMediaCache.shared.markWorkPinned(workID: workID, fileNames: cachedFileNames)
-            }
-
-            await MainActor.run {
-                guard let self, self.downloadingWorkID == workID else { return }
-                self.downloadingWorkID = nil
-                self.downloadingWorkProgress = 0
-                self.downloadingWorkStatus = nil
-                self.offlineWorkTask = nil
+            if self?.downloadingWorkID == workID {
+                self?.downloadingWorkID = nil
+                self?.downloadingWorkProgress = 0
+                self?.downloadingWorkStatus = nil
+                self?.offlineWorkTask = nil
             }
             await self?.refreshStats()
         }
@@ -296,17 +338,25 @@ actor RemoteMediaCache {
         evictMediaCacheIfNeeded(protecting: [])
     }
 
-    func currentPinnedWorkIDs() -> Set<String> {
-        // Verify pinned works still have at least one cached file on disk
+    func currentValidPinnedMap() -> [String: Set<String>] {
         let dir = Self.mediaCacheDirectory
         let fm = FileManager.default
-        var valid = Set<String>()
+        var valid: [String: Set<String>] = [:]
         for (workID, files) in pinnedWorkFiles {
-            if files.contains(where: { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }) {
-                valid.insert(workID)
+            let existing = files.filter { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }
+            if !existing.isEmpty {
+                valid[workID] = existing
             }
         }
         return valid
+    }
+
+    func pinnedFiles(for workID: String) -> Set<String> {
+        pinnedWorkFiles[workID] ?? []
+    }
+
+    func currentPinnedWorkIDs() -> Set<String> {
+        Set(currentValidPinnedMap().keys)
     }
 
     func markWorkPinned(workID: String, fileNames: Set<String>) {
@@ -407,6 +457,7 @@ actor RemoteMediaCache {
     func resolveMediaFileURL(
         for remoteURL: URL,
         protectedURLs: [URL] = [],
+        skipAutoEviction: Bool = false,
         onProgress: (@Sendable (RemoteDownloadProgress) -> Void)? = nil
     ) async throws -> URL {
         guard remoteURL.isRemoteASMRURL else { return remoteURL }
@@ -472,7 +523,9 @@ actor RemoteMediaCache {
                     protectedNames.insert(p.lastPathComponent)
                 }
             }
-            evictMediaCacheIfNeeded(protecting: protectedNames)
+            if !skipAutoEviction {
+                evictMediaCacheIfNeeded(protecting: protectedNames)
+            }
             Task { @MainActor in
                 await RemoteCacheObserver.shared.refreshStats()
             }

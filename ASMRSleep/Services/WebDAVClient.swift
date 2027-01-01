@@ -1,14 +1,14 @@
 import Foundation
 
 /// Pure-Swift WebDAV client supporting HTTP/HTTPS, Basic Auth, optional self-signed LAN TLS certs,
-/// `PROPFIND` directory listing, and high-throughput chunk-streamed `GET` downloads with live progress & cancellation.
+/// `PROPFIND` directory listing, and zero-RAM out-of-process `URLSessionDownloadTask` downloads.
 final class WebDAVClient: NSObject, @unchecked Sendable {
     let config: RemoteServerConfig
     let password: String
 
     private lazy var session: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 20
+        cfg.timeoutIntervalForRequest = 25
         cfg.timeoutIntervalForResource = 60 * 60
         return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
     }()
@@ -67,6 +67,7 @@ final class WebDAVClient: NSObject, @unchecked Sendable {
         return WebDAVResponseXMLParser.parse(data: data, requestedPath: normalized)
     }
 
+    /// Streams directly to disk via `URLSessionDownloadTask` (uses <5 MB RAM even for multi-GB works, preventing iOS OOM crashes).
     func downloadFile(
         remotePath: String,
         to destinationURL: URL,
@@ -80,7 +81,7 @@ final class WebDAVClient: NSObject, @unchecked Sendable {
         request.httpMethod = "GET"
         applyAuthHeader(to: &request)
 
-        let downloader = WebDAVChunkDownloader(
+        let downloader = WebDAVFileDownloader(
             allowInsecureTLS: config.allowInsecureTLS,
             destinationURL: destinationURL,
             onProgress: onProgress
@@ -123,24 +124,21 @@ extension WebDAVClient: URLSessionDelegate {
     }
 }
 
-// MARK: - High-Throughput Chunked URLSession Download Delegate
+// MARK: - Zero-RAM Out-of-Process URLSessionDownloadTask Delegate
 
-private final class WebDAVChunkDownloader: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+private final class WebDAVFileDownloader: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let allowInsecureTLS: Bool
     private let destinationURL: URL
     private let onProgress: @Sendable (Int64, Int64?) -> Void
 
     private let lock = NSLock()
     private var continuation: CheckedContinuation<Void, Error>?
-    private var activeTask: URLSessionDataTask?
+    private var activeTask: URLSessionDownloadTask?
     private var activeSession: URLSession?
-    private var tmpURL: URL?
-    private var fileHandle: FileHandle?
-    private var expectedSize: Int64?
-    private var downloadedBytes: Int64 = 0
     private var lastReportTime: CFAbsoluteTime = 0
-    private var responseError: Error?
-    private var finished = false
+    private var moveError: Error?
+    private var didMoveFile: Bool = false
+    private var finished: Bool = false
 
     init(
         allowInsecureTLS: Bool,
@@ -160,24 +158,17 @@ private final class WebDAVChunkDownloader: NSObject, URLSessionDataDelegate, @un
         if !fm.fileExists(atPath: parentDir.path) {
             try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
         }
-        let temp = parentDir.appendingPathComponent("\(UUID().uuidString).webdav.tmp")
-        fm.createFile(atPath: temp.path, contents: nil)
-        let handle = try FileHandle(forWritingTo: temp)
-
-        lock.lock()
-        self.tmpURL = temp
-        self.fileHandle = handle
-        lock.unlock()
 
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                 let cfg = URLSessionConfiguration.ephemeral
-                cfg.timeoutIntervalForRequest = 25
+                cfg.timeoutIntervalForRequest = 30
                 cfg.timeoutIntervalForResource = 60 * 60
-                let delegateQueue = OperationQueue()
-                delegateQueue.maxConcurrentOperationCount = 1
-                let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: delegateQueue)
-                let task = sess.dataTask(with: request)
+                cfg.urlCache = nil
+                cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+
+                let sess = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+                let task = sess.downloadTask(with: request)
 
                 self.lock.lock()
                 if self.finished {
@@ -189,8 +180,10 @@ private final class WebDAVChunkDownloader: NSObject, URLSessionDataDelegate, @un
                 self.continuation = cont
                 self.activeSession = sess
                 self.activeTask = task
+                self.lastReportTime = CFAbsoluteTimeGetCurrent()
                 self.lock.unlock()
 
+                self.onProgress(0, nil)
                 task.resume()
             }
         } onCancel: {
@@ -217,39 +210,17 @@ private final class WebDAVChunkDownloader: NSObject, URLSessionDataDelegate, @un
         finished = true
         let cont = continuation
         continuation = nil
-        let handle = fileHandle
-        fileHandle = nil
-        let temp = tmpURL
-        tmpURL = nil
         let sess = activeSession
         activeSession = nil
         activeTask = nil
         lock.unlock()
 
-        try? handle?.close()
-        sess?.invalidateAndCancel()
+        sess?.finishTasksAndInvalidate()
 
         switch result {
         case .success:
-            if let temp {
-                let fm = FileManager.default
-                if fm.fileExists(atPath: destinationURL.path) {
-                    try? fm.removeItem(at: destinationURL)
-                }
-                do {
-                    try fm.moveItem(at: temp, to: destinationURL)
-                    cont?.resume()
-                } catch {
-                    try? fm.removeItem(at: temp)
-                    cont?.resume(throwing: error)
-                }
-            } else {
-                cont?.resume(throwing: RemoteClientError.serverError("暫存檔建立失敗"))
-            }
+            cont?.resume()
         case .failure(let error):
-            if let temp {
-                try? FileManager.default.removeItem(at: temp)
-            }
             cont?.resume(throwing: error)
         }
     }
@@ -270,65 +241,77 @@ private final class WebDAVChunkDownloader: NSObject, URLSessionDataDelegate, @un
 
     func urlSession(
         _ session: URLSession,
-        dataTask: URLSessionDataTask,
-        didReceive response: URLResponse,
-        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+        downloadTask: URLSessionDownloadTask,
+        didWriteData bytesWritten: Int64,
+        totalBytesWritten: Int64,
+        totalBytesExpectedToWrite: Int64
     ) {
-        guard let http = response as? HTTPURLResponse else {
-            responseError = RemoteClientError.connectionFailed("伺服器回傳無效回應")
-            completionHandler(.cancel)
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        guard !finished else {
+            lock.unlock()
             return
         }
-        if http.statusCode == 401 || http.statusCode == 403 {
-            responseError = RemoteClientError.authenticationFailed
-            completionHandler(.cancel)
-            return
+        let shouldReport = (now - lastReportTime >= 0.18)
+        if shouldReport { lastReportTime = now }
+        lock.unlock()
+
+        if shouldReport {
+            let expected: Int64? = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : nil
+            onProgress(totalBytesWritten, expected)
         }
-        guard (200..<300).contains(http.statusCode) else {
-            responseError = RemoteClientError.serverError("下載失敗 (HTTP \(http.statusCode))")
-            completionHandler(.cancel)
-            return
-        }
-        expectedSize = http.expectedContentLength > 0 ? http.expectedContentLength : nil
-        lastReportTime = CFAbsoluteTimeGetCurrent()
-        onProgress(0, expectedSize)
-        completionHandler(.allow)
     }
 
-    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        lock.lock()
-        guard !finished, let handle = fileHandle else {
-            lock.unlock()
-            return
-        }
-        do {
-            try handle.write(contentsOf: data)
-            downloadedBytes += Int64(data.count)
-            let bytes = downloadedBytes
-            let total = expectedSize
-            let now = CFAbsoluteTimeGetCurrent()
-            let shouldReport = (now - lastReportTime >= 0.15)
-            if shouldReport { lastReportTime = now }
-            lock.unlock()
-            if shouldReport {
-                onProgress(bytes, total)
+    func urlSession(
+        _ session: URLSession,
+        downloadTask: URLSessionDownloadTask,
+        didFinishDownloadingTo location: URL
+    ) {
+        if let http = downloadTask.response as? HTTPURLResponse {
+            if http.statusCode == 401 || http.statusCode == 403 {
+                lock.lock()
+                moveError = RemoteClientError.authenticationFailed
+                lock.unlock()
+                return
             }
-        } catch {
-            responseError = error
+            if !(200..<300).contains(http.statusCode) {
+                lock.lock()
+                moveError = RemoteClientError.serverError("下載失敗 (HTTP \(http.statusCode))")
+                lock.unlock()
+                return
+            }
+        }
+
+        let fm = FileManager.default
+        do {
+            let parentDir = destinationURL.deletingLastPathComponent()
+            if !fm.fileExists(atPath: parentDir.path) {
+                try fm.createDirectory(at: parentDir, withIntermediateDirectories: true)
+            }
+            if fm.fileExists(atPath: destinationURL.path) {
+                try fm.removeItem(at: destinationURL)
+            }
+            try fm.moveItem(at: location, to: destinationURL)
+            let finalSize = (try? fm.attributesOfItem(atPath: destinationURL.path)[.size] as? NSNumber)?.int64Value ?? 0
+            onProgress(finalSize, finalSize > 0 ? finalSize : nil)
+            lock.lock()
+            didMoveFile = true
             lock.unlock()
-            dataTask.cancel()
+        } catch {
+            lock.lock()
+            moveError = error
+            lock.unlock()
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         lock.lock()
-        let customErr = responseError
-        let bytes = downloadedBytes
-        let total = expectedSize
+        let savedErr = moveError
+        let moved = didMoveFile
         lock.unlock()
 
-        if let customErr {
-            complete(with: .failure(customErr))
+        if let savedErr {
+            complete(with: .failure(savedErr))
         } else if let error {
             let nsErr = error as NSError
             if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
@@ -338,9 +321,10 @@ private final class WebDAVChunkDownloader: NSObject, URLSessionDataDelegate, @un
             } else {
                 complete(with: .failure(RemoteClientError.connectionFailed(error.localizedDescription)))
             }
-        } else {
-            onProgress(bytes, total ?? bytes)
+        } else if moved {
             complete(with: .success(()))
+        } else {
+            complete(with: .failure(RemoteClientError.serverError("下載未能完成")))
         }
     }
 }
@@ -439,7 +423,6 @@ private final class WebDAVResponseXMLParser: NSObject, XMLParserDelegate {
         let isDir = currentIsCollection || currentHref.hasSuffix("/")
         let normalized = RemoteURLHelper.normalizeRemotePath(extractedPath)
 
-        // Skip the directory itself returned by Depth: 1
         guard normalized != requestedNormalized else { return }
 
         let name = RemoteURLHelper.lastPathComponent(of: normalized)

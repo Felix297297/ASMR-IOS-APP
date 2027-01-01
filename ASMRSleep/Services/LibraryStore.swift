@@ -33,13 +33,22 @@ final class LibraryStore: ObservableObject {
     private var activeScopedURLs: [UUID: URL] = [:]
     private var workDateMap: [String: Date] = [:]
     private var remoteTrackDurations: [String: TimeInterval] = [:]
+    /// Maps active `work.id` -> path-independent `work.metadataKey` (`meta::circle::title`)
+    private var workIDToMetaKey: [String: String] = [:]
     /// Cached remote catalogs keyed by `serverID.uuidString` so remote works show up instantly on app launch!
     private var remoteCatalogByServerID: [String: [WorkItem]] = [:]
     private var lastLocalDiscoveredWorks: [WorkItem] = []
-    /// Persisted mapping: workID -> filename inside `Application Support/CustomCovers/`
+    /// Persisted mapping: metadataKey -> filename inside `Application Support/CustomCovers/`
     private var customCoverFileNames: [String: String] = [:]
     /// Auto-detected folder cover URLs (used when resetting a custom cover back to default)
     private var defaultCoverURLs: [String: URL] = [:]
+
+    private struct MetadataBackupPayload: Codable {
+        let favoriteWorkIDs: Set<String>
+        let workTags: [String: [String]]
+        let workVoiceActors: [String: [String]]
+        let playlists: [WorkPlaylist]
+    }
 
     init() {
         loadPersistedMetadata()
@@ -74,8 +83,15 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    private func stableKey(for workIDOrKey: String) -> String {
+        if workIDOrKey.hasPrefix("meta::") {
+            return workIDOrKey
+        }
+        return workIDToMetaKey[workIDOrKey] ?? workIDOrKey
+    }
+
     var filteredFavoriteWorks: [WorkItem] {
-        filteredWorks.filter { favoriteWorkIDs.contains($0.id) }
+        filteredWorks.filter { isFavorite($0.id) }
     }
 
     var allKnownTags: [String] {
@@ -89,11 +105,9 @@ final class LibraryStore: ObservableObject {
     }
 
     var filteredTagGroups: [NamedWorkGroup] {
-        let workByID = Dictionary(uniqueKeysWithValues: works.map { ($0.id, $0) })
         var tagToWorks: [String: [WorkItem]] = [:]
-        for (workID, tags) in workTags {
-            guard let work = workByID[workID] else { continue }
-            for tag in tags {
+        for work in works {
+            for tag in tags(for: work.id) {
                 tagToWorks[tag, default: []].append(work)
             }
         }
@@ -115,11 +129,9 @@ final class LibraryStore: ObservableObject {
     }
 
     var filteredVoiceActorGroups: [NamedWorkGroup] {
-        let workByID = Dictionary(uniqueKeysWithValues: works.map { ($0.id, $0) })
         var vaToWorks: [String: [WorkItem]] = [:]
-        for (workID, vas) in workVoiceActors {
-            guard let work = workByID[workID] else { continue }
-            for va in vas {
+        for work in works {
+            for va in voiceActors(for: work.id) {
                 vaToWorks[va, default: []].append(work)
             }
         }
@@ -141,8 +153,20 @@ final class LibraryStore: ObservableObject {
     }
 
     func works(in playlist: WorkPlaylist) -> [WorkItem] {
-        let workByID = Dictionary(uniqueKeysWithValues: works.map { ($0.id, $0) })
-        return playlist.workIDs.compactMap { workByID[$0] }
+        let byID = Dictionary(uniqueKeysWithValues: works.map { ($0.id, $0) })
+        var byMetaKey: [String: WorkItem] = [:]
+        for w in works where byMetaKey[w.metadataKey] == nil {
+            byMetaKey[w.metadataKey] = w
+        }
+        var seen = Set<String>()
+        var result: [WorkItem] = []
+        for token in playlist.workIDs {
+            if let w = byMetaKey[token] ?? byID[token], !seen.contains(w.id) {
+                seen.insert(w.id)
+                result.append(w)
+            }
+        }
+        return result
     }
 
     /// Circles grouped hierarchically, filtered by search query
@@ -198,17 +222,21 @@ final class LibraryStore: ObservableObject {
         return appSupport.appendingPathComponent("RemoteCatalogCache.json")
     }
 
+    private var metadataBackupFileURL: URL {
+        localDocumentsURL.appendingPathComponent("ASMRSleep_MetadataBackup.json")
+    }
+
     // MARK: - Custom Cover Management
 
     func coverURL(for work: WorkItem) -> URL? {
-        if let custom = customCoverURLs[work.id] {
+        if let custom = customCoverURLs[work.metadataKey] ?? customCoverURLs[work.id] {
             return custom
         }
         return works.first(where: { $0.id == work.id })?.coverImageURL ?? work.coverImageURL
     }
 
     func hasCustomCover(for work: WorkItem) -> Bool {
-        customCoverURLs[work.id] != nil
+        customCoverURLs[work.metadataKey] != nil || customCoverURLs[work.id] != nil
     }
 
     @discardableResult
@@ -221,18 +249,20 @@ final class LibraryStore: ObservableObject {
 
         let newFileName = "\(UUID().uuidString).jpg"
         let destinationURL = customCoversDirectoryURL.appendingPathComponent(newFileName)
+        let key = work.metadataKey
 
         do {
             try jpegData.write(to: destinationURL, options: .atomic)
 
             // Remove previous custom cover file if one existed
-            if let oldFileName = customCoverFileNames[work.id] {
+            if let oldFileName = customCoverFileNames[key] ?? customCoverFileNames.removeValue(forKey: work.id) {
                 let oldURL = customCoversDirectoryURL.appendingPathComponent(oldFileName)
                 try? FileManager.default.removeItem(at: oldURL)
             }
+            customCoverURLs.removeValue(forKey: work.id)
 
-            customCoverFileNames[work.id] = newFileName
-            customCoverURLs[work.id] = destinationURL
+            customCoverFileNames[key] = newFileName
+            customCoverURLs[key] = destinationURL
             saveCustomCovers()
             applyCoverUpdateInWorks(workID: work.id, newCoverURL: destinationURL)
             return destinationURL
@@ -244,10 +274,12 @@ final class LibraryStore: ObservableObject {
 
     @discardableResult
     func removeCustomCover(for work: WorkItem) -> URL? {
-        if let oldFileName = customCoverFileNames.removeValue(forKey: work.id) {
+        let key = work.metadataKey
+        if let oldFileName = customCoverFileNames.removeValue(forKey: key) ?? customCoverFileNames.removeValue(forKey: work.id) {
             let oldURL = customCoversDirectoryURL.appendingPathComponent(oldFileName)
             try? FileManager.default.removeItem(at: oldURL)
         }
+        customCoverURLs.removeValue(forKey: key)
         customCoverURLs.removeValue(forKey: work.id)
         saveCustomCovers()
 
@@ -258,11 +290,10 @@ final class LibraryStore: ObservableObject {
 
     // MARK: - Delete / Remove Work
 
-    /// Removes a work from the App library without deleting the user's original files on disk.
+    /// Removes a work from the App library without deleting original files or losing its saved Tags / Voice Actors.
     func removeWorkFromLibrary(_ work: WorkItem) {
         hiddenWorkIDs.insert(work.id)
         saveHiddenWorks()
-        _ = removeCustomCover(for: work)
         works.removeAll { $0.id == work.id }
     }
 
@@ -319,69 +350,86 @@ final class LibraryStore: ObservableObject {
         )
     }
 
-    // MARK: - Favorites, Tags, Voice Actors, Playlists
+    // MARK: - Favorites, Tags, Voice Actors, Playlists (Keyed by Stable Cross-Server `metadataKey`!)
 
     func isFavorite(_ workID: String) -> Bool {
-        favoriteWorkIDs.contains(workID)
+        let key = stableKey(for: workID)
+        return favoriteWorkIDs.contains(key) || favoriteWorkIDs.contains(workID)
     }
 
     func toggleFavorite(_ workID: String) {
-        if favoriteWorkIDs.contains(workID) {
+        let key = stableKey(for: workID)
+        if favoriteWorkIDs.contains(key) || favoriteWorkIDs.contains(workID) {
+            favoriteWorkIDs.remove(key)
             favoriteWorkIDs.remove(workID)
         } else {
-            favoriteWorkIDs.insert(workID)
+            favoriteWorkIDs.insert(key)
         }
         saveFavorites()
     }
 
     func tags(for workID: String) -> [String] {
-        workTags[workID] ?? []
+        let key = stableKey(for: workID)
+        if let list = workTags[key], !list.isEmpty {
+            return list
+        }
+        return workTags[workID] ?? []
     }
 
     func addTag(_ rawTag: String, to workID: String) {
         let cleaned = rawTag.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
-        var list = workTags[workID] ?? []
+        let key = stableKey(for: workID)
+        var list = workTags[key] ?? workTags.removeValue(forKey: workID) ?? []
         if !list.contains(cleaned) {
             list.append(cleaned)
-            workTags[workID] = list
+            workTags[key] = list
             saveTags()
         }
     }
 
     func removeTag(_ tag: String, from workID: String) {
-        var list = workTags[workID] ?? []
+        let key = stableKey(for: workID)
+        var list = workTags[key] ?? workTags.removeValue(forKey: workID) ?? []
         list.removeAll { $0 == tag }
         if list.isEmpty {
+            workTags.removeValue(forKey: key)
             workTags.removeValue(forKey: workID)
         } else {
-            workTags[workID] = list
+            workTags[key] = list
         }
         saveTags()
     }
 
     func voiceActors(for workID: String) -> [String] {
-        workVoiceActors[workID] ?? []
+        let key = stableKey(for: workID)
+        if let list = workVoiceActors[key], !list.isEmpty {
+            return list
+        }
+        return workVoiceActors[workID] ?? []
     }
 
     func addVoiceActor(_ rawVA: String, to workID: String) {
         let cleaned = rawVA.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
-        var list = workVoiceActors[workID] ?? []
+        let key = stableKey(for: workID)
+        var list = workVoiceActors[key] ?? workVoiceActors.removeValue(forKey: workID) ?? []
         if !list.contains(cleaned) {
             list.append(cleaned)
-            workVoiceActors[workID] = list
+            workVoiceActors[key] = list
             saveVoiceActors()
         }
     }
 
     func removeVoiceActor(_ va: String, from workID: String) {
-        var list = workVoiceActors[workID] ?? []
+        let key = stableKey(for: workID)
+        var list = workVoiceActors[key] ?? workVoiceActors.removeValue(forKey: workID) ?? []
         list.removeAll { $0 == va }
         if list.isEmpty {
+            workVoiceActors.removeValue(forKey: key)
             workVoiceActors.removeValue(forKey: workID)
         } else {
-            workVoiceActors[workID] = list
+            workVoiceActors[key] = list
         }
         saveVoiceActors()
     }
@@ -389,7 +437,7 @@ final class LibraryStore: ObservableObject {
     func createPlaylist(name: String, initialWorkID: String? = nil) {
         let cleaned = name.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleaned.isEmpty else { return }
-        let ids = initialWorkID.map { [$0] } ?? []
+        let ids = initialWorkID.map { [stableKey(for: $0)] } ?? []
         let newPlaylist = WorkPlaylist(id: UUID(), name: cleaned, workIDs: ids, dateCreated: Date())
         playlists.insert(newPlaylist, at: 0)
         savePlaylists()
@@ -401,15 +449,18 @@ final class LibraryStore: ObservableObject {
     }
 
     func isWork(_ workID: String, inPlaylist playlistID: UUID) -> Bool {
-        playlists.first(where: { $0.id == playlistID })?.workIDs.contains(workID) ?? false
+        let key = stableKey(for: workID)
+        guard let pl = playlists.first(where: { $0.id == playlistID }) else { return false }
+        return pl.workIDs.contains(key) || pl.workIDs.contains(workID)
     }
 
     func toggleWork(_ workID: String, inPlaylist playlistID: UUID) {
         guard let idx = playlists.firstIndex(where: { $0.id == playlistID }) else { return }
-        if playlists[idx].workIDs.contains(workID) {
-            playlists[idx].workIDs.removeAll { $0 == workID }
+        let key = stableKey(for: workID)
+        if playlists[idx].workIDs.contains(key) || playlists[idx].workIDs.contains(workID) {
+            playlists[idx].workIDs.removeAll { $0 == key || $0 == workID }
         } else {
-            playlists[idx].workIDs.append(workID)
+            playlists[idx].workIDs.append(key)
         }
         savePlaylists()
     }
@@ -656,17 +707,26 @@ final class LibraryStore: ObservableObject {
 
         var updatedMap = workDateMap
         var newDefaultCovers: [String: URL] = [:]
+        var newIDToMeta: [String: String] = [:]
         var finalWorks: [WorkItem] = []
 
         for work in allDiscoveredWorks {
+            newIDToMeta[work.id] = work.metadataKey
+        }
+        workIDToMetaKey = newIDToMeta
+        migrateLegacyMetadataKeysIfNeeded(for: allDiscoveredWorks)
+
+        for work in allDiscoveredWorks {
             guard !hiddenWorkIDs.contains(work.id) else { continue }
-            if updatedMap[work.id] == nil {
-                updatedMap[work.id] = work.dateAdded
-            }
+            let stableDateKey = work.metadataKey
+            let resolvedDate = updatedMap[stableDateKey] ?? updatedMap[work.id] ?? work.dateAdded
+            updatedMap[stableDateKey] = resolvedDate
+            updatedMap[work.id] = resolvedDate
+
             if let detectedCover = work.coverImageURL {
                 newDefaultCovers[work.id] = detectedCover
             }
-            if let customURL = customCoverURLs[work.id] {
+            if let customURL = customCoverURLs[work.metadataKey] ?? customCoverURLs[work.id] {
                 finalWorks.append(WorkItem(
                     id: work.id,
                     title: work.title,
@@ -674,7 +734,7 @@ final class LibraryStore: ObservableObject {
                     folderURL: work.folderURL,
                     rootBookmarkID: work.rootBookmarkID,
                     coverImageURL: customURL,
-                    dateAdded: updatedMap[work.id] ?? work.dateAdded,
+                    dateAdded: resolvedDate,
                     tracks: work.tracks,
                     allVideos: work.allVideos,
                     allSubtitles: work.allSubtitles
@@ -687,7 +747,7 @@ final class LibraryStore: ObservableObject {
                     folderURL: work.folderURL,
                     rootBookmarkID: work.rootBookmarkID,
                     coverImageURL: work.coverImageURL,
-                    dateAdded: updatedMap[work.id] ?? work.dateAdded,
+                    dateAdded: resolvedDate,
                     tracks: work.tracks,
                     allVideos: work.allVideos,
                     allSubtitles: work.allSubtitles
@@ -699,6 +759,59 @@ final class LibraryStore: ObservableObject {
         saveWorkDates()
 
         works = finalWorks.sorted { $0.dateAdded > $1.dateAdded }
+    }
+
+    /// Seamlessly migrates any legacy path-based metadata (`work.id`) into stable cross-server `work.metadataKey`.
+    private func migrateLegacyMetadataKeysIfNeeded(for discovered: [WorkItem]) {
+        var tagsChanged = false
+        var vasChanged = false
+        var favsChanged = false
+        var coversChanged = false
+        var playlistsChanged = false
+
+        for work in discovered {
+            let oldKey = work.id
+            let newKey = work.metadataKey
+            guard oldKey != newKey else { continue }
+
+            if let oldTags = workTags.removeValue(forKey: oldKey) {
+                var merged = workTags[newKey] ?? []
+                for t in oldTags where !merged.contains(t) { merged.append(t) }
+                workTags[newKey] = merged
+                tagsChanged = true
+            }
+            if let oldVAs = workVoiceActors.removeValue(forKey: oldKey) {
+                var merged = workVoiceActors[newKey] ?? []
+                for v in oldVAs where !merged.contains(v) { merged.append(v) }
+                workVoiceActors[newKey] = merged
+                vasChanged = true
+            }
+            if favoriteWorkIDs.remove(oldKey) != nil {
+                favoriteWorkIDs.insert(newKey)
+                favsChanged = true
+            }
+            if let oldCoverFile = customCoverFileNames.removeValue(forKey: oldKey) {
+                if customCoverFileNames[newKey] == nil {
+                    customCoverFileNames[newKey] = oldCoverFile
+                    customCoverURLs[newKey] = customCoverURLs.removeValue(forKey: oldKey)
+                } else {
+                    customCoverURLs.removeValue(forKey: oldKey)
+                }
+                coversChanged = true
+            }
+            for i in playlists.indices {
+                if playlists[i].workIDs.contains(oldKey) {
+                    playlists[i].workIDs = playlists[i].workIDs.map { $0 == oldKey ? newKey : $0 }
+                    playlistsChanged = true
+                }
+            }
+        }
+
+        if tagsChanged { saveTags() }
+        if vasChanged { saveVoiceActors() }
+        if favsChanged { saveFavorites() }
+        if coversChanged { saveCustomCovers() }
+        if playlistsChanged { savePlaylists() }
     }
 
     private func resolveAndActivateBookmark(_ bookmark: ImportedFolderBookmark) -> URL? {
@@ -786,6 +899,32 @@ final class LibraryStore: ObservableObject {
            let decoded = try? JSONDecoder().decode([WorkPlaylist].self, from: data) {
             playlists = decoded
         }
+
+        // Auto-restore Tags / Voice Actors / Favorites / Playlists from Documents backup if UserDefaults was cleared
+        if workTags.isEmpty && workVoiceActors.isEmpty && favoriteWorkIDs.isEmpty && playlists.isEmpty,
+           let backupData = try? Data(contentsOf: metadataBackupFileURL),
+           let backup = try? JSONDecoder().decode(MetadataBackupPayload.self, from: backupData) {
+            favoriteWorkIDs = backup.favoriteWorkIDs
+            workTags = backup.workTags
+            workVoiceActors = backup.workVoiceActors
+            playlists = backup.playlists
+            saveFavorites()
+            saveTags()
+            saveVoiceActors()
+            savePlaylists()
+        }
+    }
+
+    private func writeMetadataBackupFile() {
+        let payload = MetadataBackupPayload(
+            favoriteWorkIDs: favoriteWorkIDs,
+            workTags: workTags,
+            workVoiceActors: workVoiceActors,
+            playlists: playlists
+        )
+        if let data = try? JSONEncoder().encode(payload) {
+            try? data.write(to: metadataBackupFileURL, options: .atomic)
+        }
     }
 
     private func saveHiddenWorks() {
@@ -798,24 +937,28 @@ final class LibraryStore: ObservableObject {
         if let data = try? JSONEncoder().encode(favoriteWorkIDs) {
             UserDefaults.standard.set(data, forKey: favoritesKey)
         }
+        writeMetadataBackupFile()
     }
 
     private func saveTags() {
         if let data = try? JSONEncoder().encode(workTags) {
             UserDefaults.standard.set(data, forKey: tagsKey)
         }
+        writeMetadataBackupFile()
     }
 
     private func saveVoiceActors() {
         if let data = try? JSONEncoder().encode(workVoiceActors) {
             UserDefaults.standard.set(data, forKey: voiceActorsKey)
         }
+        writeMetadataBackupFile()
     }
 
     private func savePlaylists() {
         if let data = try? JSONEncoder().encode(playlists) {
             UserDefaults.standard.set(data, forKey: playlistsKey)
         }
+        writeMetadataBackupFile()
     }
 
     private func saveCustomCovers() {

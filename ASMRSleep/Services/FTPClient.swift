@@ -368,10 +368,12 @@ final class FTPSession: @unchecked Sendable {
                 try Task.checkCancellation()
                 let (chunk, isEOF) = try await dataConn.receiveChunk(maxLength: 262144, timeout: 30.0)
                 if !chunk.isEmpty {
-                    try handle.write(contentsOf: chunk)
+                    try autoreleasepool {
+                        try handle.write(contentsOf: chunk)
+                    }
                     downloaded += Int64(chunk.count)
                     let now = CFAbsoluteTimeGetCurrent()
-                    if now - lastReportTime >= 0.15 {
+                    if now - lastReportTime >= 0.18 {
                         lastReportTime = now
                         onProgress(downloaded, expectedSize)
                     }

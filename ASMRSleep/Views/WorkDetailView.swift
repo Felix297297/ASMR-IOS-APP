@@ -378,16 +378,27 @@ struct WorkDetailView: View {
         } message: {
             Text("「\(liveWork.title)」")
         }
-        .confirmationDialog("離線快取此作品", isPresented: $showOfflineCacheDialog, titleVisibility: .visible) {
-            Button("快取音軌與字幕（省空間）") {
-                cacheObserver.startOfflineDownload(
-                    for: liveWork,
-                    preferredAudio: engine.preferredAudioSource,
-                    includeVideos: false
-                )
-            }
-            if liveWork.hasAnyVideo {
-                Button("快取音軌＋字幕影片（完整離線）") {
+        .confirmationDialog(offlineCacheDialogTitle, isPresented: $showOfflineCacheDialog, titleVisibility: .visible) {
+            let status = cacheObserver.offlineCacheStatus(for: liveWork, preferredAudio: engine.preferredAudioSource)
+            if status == .notCached {
+                Button("快取音軌與字幕（省空間）") {
+                    cacheObserver.startOfflineDownload(
+                        for: liveWork,
+                        preferredAudio: engine.preferredAudioSource,
+                        includeVideos: false
+                    )
+                }
+                if liveWork.hasAnyVideo {
+                    Button("快取音軌＋字幕影片（完整離線）") {
+                        cacheObserver.startOfflineDownload(
+                            for: liveWork,
+                            preferredAudio: engine.preferredAudioSource,
+                            includeVideos: true
+                        )
+                    }
+                }
+            } else if status == .cachedAudioOnly && liveWork.hasAnyVideo {
+                Button("補快取字幕影片（升級為完整離線）") {
                     cacheObserver.startOfflineDownload(
                         for: liveWork,
                         preferredAudio: engine.preferredAudioSource,
@@ -395,7 +406,8 @@ struct WorkDetailView: View {
                     )
                 }
             }
-            if cacheObserver.isWorkPinnedOffline(liveWork.id) {
+
+            if status.isCached {
                 Button("清除此作品離線快取", role: .destructive) {
                     Task {
                         await cacheObserver.removeOfflinePin(for: liveWork.id)
@@ -404,7 +416,15 @@ struct WorkDetailView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("快取後可於離線狀態收聽，且不會被自動快取清理移除。")
+            let status = cacheObserver.offlineCacheStatus(for: liveWork, preferredAudio: engine.preferredAudioSource)
+            switch status {
+            case .notCached:
+                Text("快取後可於離線狀態收聽，且不會被自動快取清理移除。")
+            case .cachedAudioOnly:
+                Text("此作品的音軌已完成離線快取，無需重複快取。")
+            case .cachedComplete:
+                Text("此作品已完整離線快取，無需重複快取。")
+            }
         }
         .sheet(isPresented: $showPhotoLibraryPicker) {
             PhotoLibraryImagePicker { image in
@@ -450,10 +470,19 @@ struct WorkDetailView: View {
         }
     }
 
+    private var offlineCacheDialogTitle: String {
+        let status = cacheObserver.offlineCacheStatus(for: liveWork, preferredAudio: engine.preferredAudioSource)
+        switch status {
+        case .notCached: return "離線快取此作品"
+        case .cachedAudioOnly: return "已離線快取（音軌）"
+        case .cachedComplete: return "已完整離線快取"
+        }
+    }
+
     @ViewBuilder
     private var remoteOfflineStatusPill: some View {
         let isDownloadingThis = (cacheObserver.downloadingWorkID == liveWork.id)
-        let isPinned = cacheObserver.isWorkPinnedOffline(liveWork.id)
+        let status = cacheObserver.offlineCacheStatus(for: liveWork, preferredAudio: engine.preferredAudioSource)
 
         if isDownloadingThis {
             HStack(spacing: 8) {
@@ -480,10 +509,12 @@ struct WorkDetailView: View {
                 showOfflineCacheDialog = true
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: isPinned ? "checkmark.circle.fill" : "wifi")
+                    Image(systemName: status.isCached ? "checkmark.circle.fill" : "wifi")
                         .font(.caption2.weight(.bold))
-                        .foregroundStyle(isPinned ? Color(red: 0.35, green: 0.90, blue: 0.58) : .white.opacity(0.85))
-                    Text(isPinned ? "已離線快取 · 點擊管理" : "遠端伺服器 · 點擊快取離線")
+                        .foregroundStyle(status.isCached ? Color(red: 0.35, green: 0.90, blue: 0.58) : .white.opacity(0.85))
+                    Text(status == .cachedComplete
+                         ? "已完整離線快取"
+                         : (status == .cachedAudioOnly ? "已離線快取（音軌）" : "遠端伺服器 · 點擊快取離線"))
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.88))
                 }

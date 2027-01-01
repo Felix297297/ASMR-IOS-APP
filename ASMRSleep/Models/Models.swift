@@ -171,6 +171,14 @@ struct WorkItem: Identifiable, Hashable, Codable {
         folderURL.remoteASMRServerID
     }
 
+    /// Stable path-independent identity (`circle::title`) so Tags, Voice Actors, Favorites,
+    /// Playlists, and Custom Covers survive re-importing or switching between Local / FTP / WebDAV servers!
+    var metadataKey: String {
+        let c = circleName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let t = title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return "meta::\(c)::\(t)"
+    }
+
     var availableAudioSources: [AudioSourceType] {
         var set = Set<AudioSourceType>()
         for track in tracks {

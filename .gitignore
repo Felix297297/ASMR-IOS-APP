@@ -14,3 +14,6 @@ Thumbs.db
 desktop.ini
 *.swp
 *~.nib
+
+# Local Windows companion scripts & status
+PC_Server/

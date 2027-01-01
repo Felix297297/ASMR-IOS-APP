@@ -68,42 +68,66 @@ enum FilenameParser {
     }
 
     /// Automatically extracts a clean human-readable title and track number from DLsite audio filenames.
+    /// Iteratively strips repeated prefixes like `01_Tr 01 プロローグ...`, `Tr 02「...」`, `Track 03 - ...`, `[04] ...`.
     static func parseTrackFilename(_ fileName: String) -> ParsedTrackName {
         let stem = stripMediaAndSubtitleExtensions(from: fileName)
 
         // Strip optional leading RJ code like `RJ123456_` or `[RJ123456] `
-        var working = stem
-        if let rjRegex = try? NSRegularExpression(pattern: #"^(?:[\[［【]?RJ\d+[\]］】]?[\s_\-\.]+)"#, options: [.caseInsensitive]) {
+        var working = stem.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let rjRegex = try? NSRegularExpression(pattern: #"^(?:[\[［【]?RJ\d+[\]］】]?[\s　_\-\.]+)"#, options: [.caseInsensitive]) {
             let fullRange = NSRange(working.startIndex..., in: working)
             working = rjRegex.stringByReplacingMatches(in: working, range: fullRange, withTemplate: "")
         }
 
-        let patterns: [String] = [
-            // track01_Title, Track 01 - Title, tr01_Title, ch01_Title, chapter01_Title, part01_Title, #01_Title
-            #"^(?:track|tr|chapter|chap|ch|part|disc|ep|no|#)\s*\.?\s*(\d{1,3})\s*[_\-\.\s　：:、]+(.+)$"#,
-            // [01] Title, 【01】Title, (01) Title
-            #"^[\[［【\(（]\s*(?:track|tr|ch)?\s*(\d{1,3})\s*[\]］】\)）]\s*[_\-\.\s　：:、]*(.+)$"#,
+        let explicitPrefixPatterns: [String] = [
+            // track01_Title, Track 01 - Title, Tr 01 プロローグ, Tr 02「...」, Tr.01_..., ch01..., #01...
+            #"^(?:track|tr|chapter|chap|ch|part|disc|ep|no|#)\s*\.?\s*(\d{1,3})\s*(?:[_\-\.\s　：:、]+|(?=[「『【［\[（\(]|[^\x00-\x7F]))(.+)$"#,
+            // [01] Title, 【01】Title, (01) Title, [Tr 01] Title
+            #"^[\[［【\(（]\s*(?:track|tr|ch)?\s*\.?\s*(\d{1,3})\s*[\]］】\)）]\s*[_\-\.\s　：:、]*(.+)$"#
+        ]
+        let bareNumberPatterns: [String] = [
             // 01_Title, 01. Title, 01-Title, 01 Title
             #"^(\d{1,3})\s*[_\-\.\s　：:、]+(.+)$"#,
-            // 01Title (when digits immediately precede CJK characters)
+            // 01Title (when digits immediately precede CJK or bracket characters)
             #"^(\d{1,3})([^\d\s_\-\.].+)$"#
         ]
 
-        for pattern in patterns {
-            if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
-               let match = regex.firstMatch(in: working, range: NSRange(working.startIndex..., in: working)),
-               let numRange = Range(match.range(at: 1), in: working),
-               let titleRange = Range(match.range(at: 2), in: working) {
-                let number = Int(working[numRange])
-                let cleaned = cleanTitleText(String(working[titleRange]))
-                if !cleaned.isEmpty {
-                    return ParsedTrackName(
-                        number: number,
-                        title: cleaned,
-                        normalizedKey: normalizeForMatching(cleaned)
-                    )
+        var detectedNumber: Int? = nil
+        var strippedAny = false
+
+        // Pass 0 allows bare leading numbers (`01_...`) or explicit labels (`Tr 01 ...`).
+        // Subsequent passes ONLY peel explicit labels (`Tr 01`, `[01]`) so real titles like `2人きりの...` are never mangled!
+        for pass in 0..<3 {
+            let activePatterns = (pass == 0) ? (explicitPrefixPatterns + bareNumberPatterns) : explicitPrefixPatterns
+            var matchedThisPass = false
+            for pattern in activePatterns {
+                if let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+                   let match = regex.firstMatch(in: working, range: NSRange(working.startIndex..., in: working)),
+                   let numRange = Range(match.range(at: 1), in: working),
+                   let titleRange = Range(match.range(at: 2), in: working) {
+                    let candidateTitle = cleanTitleText(String(working[titleRange]))
+                    if !candidateTitle.isEmpty {
+                        if detectedNumber == nil {
+                            detectedNumber = Int(working[numRange])
+                        }
+                        working = candidateTitle
+                        strippedAny = true
+                        matchedThisPass = true
+                        break
+                    }
                 }
             }
+            if !matchedThisPass {
+                break
+            }
+        }
+
+        if strippedAny {
+            return ParsedTrackName(
+                number: detectedNumber,
+                title: working,
+                normalizedKey: normalizeForMatching(working)
+            )
         }
 
         // Handle bare numbered files like `track01.mp3` or `chapter01.mp4`
