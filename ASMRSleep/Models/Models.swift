@@ -256,6 +256,28 @@ struct WorkPlaylist: Identifiable, Codable, Hashable {
     let dateCreated: Date
 }
 
+struct WorkPlaybackProgress: Codable, Equatable, Hashable {
+    let workMetaKey: String
+    let trackIndex: Int
+    let positionSeconds: TimeInterval
+    let durationSeconds: TimeInterval
+    let audioSourceRaw: String?
+    let updatedAt: Date
+
+    var hasResumableProgress: Bool {
+        trackIndex > 0 || positionSeconds >= 2.0
+    }
+}
+
+struct LastPlaybackSession: Codable, Equatable {
+    let workID: String
+    let workMetaKey: String
+    let trackIndex: Int
+    let positionSeconds: TimeInterval
+    let audioSourceRaw: String?
+    let updatedAt: Date
+}
+
 struct ImportedFolderBookmark: Identifiable, Codable, Hashable {
     let id: UUID
     let displayName: String

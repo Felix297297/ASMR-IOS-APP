@@ -15,6 +15,7 @@ struct WorkDetailView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var engine: AudioVideoSyncEngine
     @ObservedObject private var cacheObserver = RemoteCacheObserver.shared
+    @ObservedObject private var progressStore = PlaybackProgressStore.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var palette: ArtworkPalette = .fallback
@@ -92,6 +93,36 @@ struct WorkDetailView: View {
 
     private var isFavorited: Bool {
         library.isFavorite(work.id)
+    }
+
+    private var savedProgress: WorkPlaybackProgress? {
+        if engine.currentWork?.id == liveWork.id {
+            if engine.currentTrackIndex > 0 || engine.currentTime >= 2.0 {
+                return WorkPlaybackProgress(
+                    workMetaKey: liveWork.metadataKey,
+                    trackIndex: engine.currentTrackIndex,
+                    positionSeconds: engine.currentTime,
+                    durationSeconds: engine.duration,
+                    audioSourceRaw: engine.activeAudioSource.rawValue,
+                    updatedAt: Date()
+                )
+            }
+        }
+        return progressStore.progress(for: liveWork)
+    }
+
+    private var progressSummaryLabel: String? {
+        guard let prog = savedProgress, !liveWork.tracks.isEmpty else { return nil }
+        let safeIdx = min(max(prog.trackIndex, 0), liveWork.tracks.count - 1)
+        let trk = liveWork.tracks[safeIdx]
+        let timeStr = TimeFormatterHelper.format(prog.positionSeconds)
+        if let sec = trk.sectionName, !sec.isEmpty {
+            let numInSection = trackSections
+                .first(where: { $0.title == sec })?
+                .items.first(where: { $0.flatIndex == safeIdx })?.displayNumber ?? (safeIdx + 1)
+            return "上次進度：\(sec) 第 \(numInSection) 軌 · \(timeStr)"
+        }
+        return "上次進度：第 \(safeIdx + 1) 軌 · \(timeStr)"
     }
 
     var body: some View {
@@ -188,12 +219,16 @@ struct WorkDetailView: View {
 
                         Button {
                             let latestWork = library.works.first(where: { $0.id == work.id }) ?? work
-                            engine.play(work: latestWork, startingAt: 0)
+                            if savedProgress != nil {
+                                engine.playOrResume(work: latestWork)
+                            } else {
+                                engine.play(work: latestWork, startingAt: 0)
+                            }
                         } label: {
                             HStack(spacing: 8) {
                                 Image(systemName: "play.fill")
                                     .font(.subheadline.weight(.bold))
-                                Text("播放")
+                                Text(savedProgress != nil ? "繼續播放" : "播放")
                                     .font(.subheadline.weight(.bold))
                             }
                             .frame(minWidth: 164)
@@ -217,6 +252,13 @@ struct WorkDetailView: View {
                         .buttonStyle(.plain)
                     }
                     .padding(.top, 2)
+
+                    if let progressSummary = progressSummaryLabel {
+                        Text(progressSummary)
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.66))
+                            .padding(.top, -6)
+                    }
 
                     // Image 3-inspired Tags & Voice Actors chips (styled in our Apple Music dark glass theme!)
                     metadataChipsSection
@@ -362,6 +404,15 @@ struct WorkDetailView: View {
                         workBrowserSource = library.browserSource(for: liveWork)
                     } label: {
                         Label("瀏覽作品全部檔案與圖片", systemImage: "folder")
+                    }
+
+                    if savedProgress != nil {
+                        Button {
+                            let latestWork = library.works.first(where: { $0.id == work.id }) ?? work
+                            engine.play(work: latestWork, startingAt: 0)
+                        } label: {
+                            Label("從頭開始播放", systemImage: "arrow.counterclockwise")
+                        }
                     }
 
                     Menu {

@@ -262,7 +262,11 @@ struct ContentView: View {
             engine.trackDurationObserver = { [weak library] trackID, workID, duration in
                 library?.recordTrackDuration(duration, trackID: trackID, workID: workID)
             }
+            // Restore last playing work & position immediately from cached catalog (0ms launch restore!)
+            engine.restoreLastSessionIfNeeded(from: library.works)
             await library.rescanLibrary()
+            // Second pass in case the last played work came from a local folder bookmark discovered during rescan
+            engine.restoreLastSessionIfNeeded(from: library.works)
         }
     }
 

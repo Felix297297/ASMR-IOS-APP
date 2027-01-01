@@ -106,6 +106,9 @@ final class AudioVideoSyncEngine: ObservableObject {
 
     private var cachedArtworkImage: UIImage?
     private var cachedArtworkPath: String?
+    /// When a previous session is restored after killing & reopening the app, holds the resume timestamp until the user taps Play.
+    private var pendingRestoredStartTime: TimeInterval?
+    private var lastProgressPersistTime: CFAbsoluteTime = 0
 
     init() {
         configureAudioSession()
@@ -145,16 +148,114 @@ final class AudioVideoSyncEngine: ObservableObject {
         updateNowPlayingMetadata()
     }
 
-    /// Plays a work starting at `trackIndex` (default 0) and continues strictly 1 -> 2 -> 3...
-    func play(work: WorkItem, startingAt trackIndex: Int = 0, enableWholeWorkShuffle: Bool? = nil) {
+    /// Restores the last playing work & timestamp after the app is swiped away / restarted (paused, ready to resume in 1 tap!).
+    func restoreLastSessionIfNeeded(from works: [WorkItem]) {
+        guard currentWork == nil else { return }
+        guard let session = PlaybackProgressStore.shared.lastSession else { return }
+        guard let matchedWork = works.first(where: { $0.id == session.workID })
+            ?? works.first(where: { $0.metadataKey == session.workMetaKey }),
+              !matchedWork.tracks.isEmpty else {
+            return
+        }
+
+        let safeIndex = min(max(session.trackIndex, 0), matchedWork.tracks.count - 1)
+        let track = matchedWork.tracks[safeIndex]
+        let restoredPos = max(0, session.positionSeconds)
+
+        if let rawSource = session.audioSourceRaw,
+           let source = AudioSourceType(rawValue: rawSource),
+           track.audioURLs[source] != nil {
+            preferredAudioSource = source
+            activeAudioSource = source
+        } else if let resolved = track.resolvedAudio(preferred: preferredAudioSource) {
+            activeAudioSource = resolved.source
+        }
+
+        currentWork = matchedWork
+        currentTrackIndex = safeIndex
+        currentTime = restoredPos
+        duration = max(track.duration, restoredPos)
+        pendingRestoredStartTime = restoredPos
+        isPlaying = false
+
+        let palette = ArtworkColorCache.shared.palette(for: matchedWork.coverImageURL)
+        ambientPalette = palette
+        ambientColor = palette.top
+        if let coverURL = matchedWork.coverImageURL, coverURL.isRemoteASMRURL {
+            let targetWorkID = matchedWork.id
+            Task { [weak self] in
+                let fetchedPalette = await ArtworkColorCache.shared.paletteAsync(for: coverURL)
+                guard let self, self.currentWork?.id == targetWorkID else { return }
+                self.ambientPalette = fetchedPalette
+                self.ambientColor = fetchedPalette.top
+            }
+        }
+
+        selectedVideoVariant = resolveDefaultVideoVariant(for: track)
+        if selectedVideoVariant == nil {
+            isVideoModeEnabled = false
+        }
+        refreshSubtitleSelection(for: track, in: matchedWork)
+    }
+
+    /// Plays `work` from saved progress if available ("繼續播放"), or starts fresh from Track 1 ("播放").
+    func playOrResume(work: WorkItem) {
         guard !work.tracks.isEmpty else { return }
-        CrashLogger.breadcrumb("play work=\(work.title) trackIndex=\(trackIndex)")
+        if currentWork?.id == work.id {
+            if !isPlaying {
+                resume()
+            }
+            return
+        }
+
+        if let saved = PlaybackProgressStore.shared.progress(for: work) {
+            var targetIndex = min(max(saved.trackIndex, 0), work.tracks.count - 1)
+            var targetPos = max(0, saved.positionSeconds)
+
+            if saved.durationSeconds > 5 && targetPos >= saved.durationSeconds - 1.5 {
+                if targetIndex + 1 < work.tracks.count {
+                    targetIndex += 1
+                    targetPos = 0
+                } else {
+                    targetIndex = 0
+                    targetPos = 0
+                }
+            }
+
+            if let rawSource = saved.audioSourceRaw,
+               let source = AudioSourceType(rawValue: rawSource),
+               work.tracks[targetIndex].audioURLs[source] != nil {
+                preferredAudioSource = source
+            }
+
+            play(work: work, startingAt: targetIndex, resumeAt: targetPos)
+        } else {
+            play(work: work, startingAt: 0)
+        }
+    }
+
+    /// Plays a work starting at `trackIndex` (default 0) and optional `resumeAt` timestamp, continuing strictly 1 -> 2 -> 3...
+    func play(
+        work: WorkItem,
+        startingAt trackIndex: Int = 0,
+        resumeAt startSeconds: TimeInterval = 0,
+        enableWholeWorkShuffle: Bool? = nil
+    ) {
+        guard !work.tracks.isEmpty else { return }
+        // Save the previous work's exact playback progress before switching!
+        if currentWork != nil {
+            persistCurrentProgress(syncNow: false)
+        }
+
+        CrashLogger.breadcrumb("play work=\(work.title) trackIndex=\(trackIndex) start=\(startSeconds)")
         if let shuffle = enableWholeWorkShuffle {
             wholeWorkShuffleEnabled = shuffle
         }
 
         let safeIndex = min(max(trackIndex, 0), work.tracks.count - 1)
+        let clampedStart = max(0, startSeconds)
         let isSameWork = (currentWork?.id == work.id)
+        pendingRestoredStartTime = nil
         currentWork = work
         currentTrackIndex = safeIndex
 
@@ -186,7 +287,8 @@ final class AudioVideoSyncEngine: ObservableObject {
         }
         refreshSubtitleSelection(for: track, in: work)
 
-        loadCurrentTrack(startTime: 0, shouldPlay: true, isTrackChange: true, isFormatSwitch: false)
+        loadCurrentTrack(startTime: clampedStart, shouldPlay: true, isTrackChange: true, isFormatSwitch: false)
+        persistCurrentProgress(overridePosition: clampedStart, syncNow: false)
     }
 
     func playRandomWork(from works: [WorkItem]) {
@@ -217,6 +319,12 @@ final class AudioVideoSyncEngine: ObservableObject {
 
     func resume() {
         guard currentTrack != nil else { return }
+        if player.currentItem == nil && !isLoadingMedia {
+            let resumeTime = pendingRestoredStartTime ?? currentTime
+            pendingRestoredStartTime = nil
+            loadCurrentTrack(startTime: max(0, resumeTime), shouldPlay: true, isTrackChange: true, isFormatSwitch: false)
+            return
+        }
         activateAudioSession()
         player.volume = 1.0
         player.play()
@@ -227,7 +335,24 @@ final class AudioVideoSyncEngine: ObservableObject {
     func pause() {
         player.pause()
         isPlaying = false
+        persistCurrentProgress(syncNow: true)
         updateNowPlayingPlaybackState()
+    }
+
+    func persistCurrentProgress(overridePosition: TimeInterval? = nil, syncNow: Bool = false) {
+        guard let work = currentWork, !work.tracks.isEmpty else { return }
+        let pos = overridePosition ?? currentPlaybackSeconds()
+        let dur = max(duration, currentTrack?.duration ?? 0)
+        lastProgressPersistTime = CFAbsoluteTimeGetCurrent()
+        PlaybackProgressStore.shared.saveProgress(
+            work: work,
+            trackIndex: currentTrackIndex,
+            position: pos,
+            duration: dur,
+            audioSource: activeAudioSource,
+            updateLastSession: true,
+            syncNow: syncNow
+        )
     }
 
     func stopIfPlaying(workID: String) {
@@ -247,6 +372,7 @@ final class AudioVideoSyncEngine: ObservableObject {
         muxedVideoVariantID = nil
         isCurrentItemUsingAlacCache = false
         currentRawAudioURL = nil
+        pendingRestoredStartTime = nil
         currentWork = nil
         currentTrackIndex = 0
         currentTime = 0
@@ -265,6 +391,7 @@ final class AudioVideoSyncEngine: ObservableObject {
         guard let work = currentWork else { return }
 
         if currentTrackIndex + 1 < work.tracks.count {
+            pendingRestoredStartTime = nil
             currentTrackIndex += 1
             let nextItem = work.tracks[currentTrackIndex]
             selectedVideoVariant = resolveDefaultVideoVariant(for: nextItem)
@@ -273,6 +400,7 @@ final class AudioVideoSyncEngine: ObservableObject {
             }
             refreshSubtitleSelection(for: nextItem, in: work)
             loadCurrentTrack(startTime: 0, shouldPlay: true, isTrackChange: true, isFormatSwitch: false)
+            persistCurrentProgress(overridePosition: 0, syncNow: false)
         } else {
             if !userInitiated && sleepTimerMode == .endOfWork {
                 clearSleepTimer()
@@ -298,6 +426,7 @@ final class AudioVideoSyncEngine: ObservableObject {
             return
         }
         if currentTrackIndex > 0 {
+            pendingRestoredStartTime = nil
             currentTrackIndex -= 1
             let prevItem = work.tracks[currentTrackIndex]
             selectedVideoVariant = resolveDefaultVideoVariant(for: prevItem)
@@ -306,6 +435,7 @@ final class AudioVideoSyncEngine: ObservableObject {
             }
             refreshSubtitleSelection(for: prevItem, in: work)
             loadCurrentTrack(startTime: 0, shouldPlay: isPlaying, isTrackChange: true, isFormatSwitch: false)
+            persistCurrentProgress(overridePosition: 0, syncNow: false)
         } else {
             seek(to: 0)
         }
@@ -320,10 +450,18 @@ final class AudioVideoSyncEngine: ObservableObject {
     }
 
     func seek(to seconds: TimeInterval) {
-        guard !isLoadingMedia, player.currentItem != nil, seconds.isFinite else { return }
-        CrashLogger.breadcrumb("seek to=\(seconds) dur=\(duration)")
+        guard !isLoadingMedia, seconds.isFinite else { return }
         let clamped = min(max(seconds, 0), max(duration, 0))
+        if player.currentItem == nil {
+            guard currentTrack != nil else { return }
+            currentTime = clamped
+            pendingRestoredStartTime = clamped
+            persistCurrentProgress(overridePosition: clamped, syncNow: false)
+            return
+        }
+        CrashLogger.breadcrumb("seek to=\(seconds) dur=\(duration)")
         currentTime = clamped
+        persistCurrentProgress(overridePosition: clamped, syncNow: false)
 
         // If we are on a raw .flac track whose sample-exact ALAC cache just finished building in the background,
         // upgrade to the ALAC cache right on this seek so the scrub lands at 0.000ms precision!
@@ -649,8 +787,8 @@ final class AudioVideoSyncEngine: ObservableObject {
             muxedVideoVariantID = nil
             currentVideoOffsetSeconds = 0
             currentRawAudioURL = nil
-            currentTime = 0
-            duration = track.duration
+            currentTime = max(0, startTime)
+            duration = max(track.duration, startTime)
         }
 
         if isFormatSwitch {
@@ -1004,6 +1142,9 @@ final class AudioVideoSyncEngine: ObservableObject {
     }
 
     private func currentPlaybackSeconds() -> TimeInterval {
+        guard player.currentItem != nil, !isLoadingMedia else {
+            return currentTime
+        }
         let secs = CMTimeGetSeconds(player.currentTime())
         if secs.isFinite && secs >= 0 {
             return secs
@@ -1017,11 +1158,17 @@ final class AudioVideoSyncEngine: ObservableObject {
         syncTimerCancellable = Timer.publish(every: 0.15, on: .main, in: .common)
             .autoconnect()
             .sink { [weak self] _ in
-                guard let self, self.currentTrack != nil else { return }
+                guard let self, self.currentTrack != nil, self.player.currentItem != nil, !self.isLoadingMedia else { return }
 
                 let secs = CMTimeGetSeconds(self.player.currentTime())
                 if secs.isFinite && secs >= 0 && !self.isSeeking {
                     self.currentTime = secs
+                    if self.isPlaying {
+                        let now = CFAbsoluteTimeGetCurrent()
+                        if now - self.lastProgressPersistTime >= 3.0 {
+                            self.persistCurrentProgress(overridePosition: secs, syncNow: false)
+                        }
+                    }
                 }
 
                 if let itemDur = self.player.currentItem?.duration {
@@ -1071,6 +1218,17 @@ final class AudioVideoSyncEngine: ObservableObject {
         let nc = NotificationCenter.default
 
         nc.addObserver(
+            forName: UIApplication.willResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                // Immediately flush exact playback timestamp before user can swipe-kill the app in App Switcher!
+                self?.persistCurrentProgress(syncNow: true)
+            }
+        }
+
+        nc.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil,
             queue: .main
@@ -1079,6 +1237,17 @@ final class AudioVideoSyncEngine: ObservableObject {
                 // Detach AVPlayerLayer (via isAppInBackground = true) so iOS keeps background audio playing
                 // WITHOUT disabling AVPlayerItem video tracks!
                 self?.isAppInBackground = true
+                self?.persistCurrentProgress(syncNow: true)
+            }
+        }
+
+        nc.addObserver(
+            forName: UIApplication.willTerminateNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.persistCurrentProgress(syncNow: true)
             }
         }
 

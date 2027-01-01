@@ -296,10 +296,12 @@ final class LibraryStore: ObservableObject {
         hiddenWorkIDs.insert(work.id)
         saveHiddenWorks()
         works.removeAll { $0.id == work.id }
+        PlaybackProgressStore.shared.clearProgress(for: work)
     }
 
     /// Permanently deletes the work's folder from disk (when writable) and removes it from the library.
     func deleteWorkPermanently(_ work: WorkItem) {
+        PlaybackProgressStore.shared.clearProgress(for: work)
         if work.isRemote {
             Task {
                 await RemoteCacheObserver.shared.removeOfflinePin(for: work.id)
