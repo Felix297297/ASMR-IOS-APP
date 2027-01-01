@@ -135,40 +135,49 @@ final class PrefixOffsetAligner {
         let step = decimation
         var pcmScratch: [Float] = []
 
-        while envelope.count < maxBins, let sampleBuffer = output.copyNextSampleBuffer() {
-            guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { continue }
-            let totalBytes = CMBlockBufferGetDataLength(blockBuffer)
-            let floatCount = totalBytes / MemoryLayout<Float>.size
-            guard floatCount > 0 else { continue }
+        while envelope.count < maxBins {
+            let shouldContinue: Bool = autoreleasepool {
+                guard let sampleBuffer = output.copyNextSampleBuffer() else {
+                    return false
+                }
+                guard let blockBuffer = CMSampleBufferGetDataBuffer(sampleBuffer) else { return true }
+                let totalBytes = CMBlockBufferGetDataLength(blockBuffer)
+                let floatCount = totalBytes / MemoryLayout<Float>.size
+                guard floatCount > 0 else { return true }
 
-            if pcmScratch.count < floatCount {
-                pcmScratch = [Float](repeating: 0, count: floatCount)
-            }
+                if pcmScratch.count < floatCount {
+                    pcmScratch = [Float](repeating: 0, count: floatCount)
+                }
 
-            let status = pcmScratch.withUnsafeMutableBytes { destBytes -> OSStatus in
-                guard let base = destBytes.baseAddress else { return -1 }
-                return CMBlockBufferCopyDataBytes(
-                    blockBuffer,
-                    atOffset: 0,
-                    dataLength: floatCount * MemoryLayout<Float>.size,
-                    destination: base
-                )
-            }
-            guard status == kCMBlockBufferNoErr else { continue }
+                let status = pcmScratch.withUnsafeMutableBytes { destBytes -> OSStatus in
+                    guard let base = destBytes.baseAddress else { return -1 }
+                    return CMBlockBufferCopyDataBytes(
+                        blockBuffer,
+                        atOffset: 0,
+                        dataLength: floatCount * MemoryLayout<Float>.size,
+                        destination: base
+                    )
+                }
+                guard status == kCMBlockBufferNoErr else { return true }
 
-            for i in 0..<floatCount {
-                let s = pcmScratch[i]
-                binSumSq += s * s
-                binCount += 1
-                if binCount >= step {
-                    let rms = sqrtf(binSumSq / Float(step))
-                    envelope.append(log1pf(rms * 40.0))
-                    binSumSq = 0
-                    binCount = 0
-                    if envelope.count >= maxBins {
-                        break
+                for i in 0..<floatCount {
+                    let s = pcmScratch[i]
+                    binSumSq += s * s
+                    binCount += 1
+                    if binCount >= step {
+                        let rms = sqrtf(binSumSq / Float(step))
+                        envelope.append(log1pf(rms * 40.0))
+                        binSumSq = 0
+                        binCount = 0
+                        if envelope.count >= maxBins {
+                            break
+                        }
                     }
                 }
+                return true
+            }
+            if !shouldContinue {
+                break
             }
         }
 

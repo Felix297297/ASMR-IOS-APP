@@ -7,6 +7,10 @@ struct ASMRSleepApp: App {
     @StateObject private var libraryStore = LibraryStore()
     @StateObject private var syncEngine = AudioVideoSyncEngine()
 
+    init() {
+        CrashLogger.install()
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView()

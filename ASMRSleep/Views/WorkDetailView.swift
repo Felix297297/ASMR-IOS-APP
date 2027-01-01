@@ -345,87 +345,96 @@ struct WorkDetailView: View {
         .background(InteractivePopGestureEnabler())
         .navigationBarBackButtonHidden(true)
         .toolbar(.hidden, for: .navigationBar)
-        .confirmationDialog("設定作品封面", isPresented: $showCoverSourceDialog, titleVisibility: .visible) {
-            Button("從相簿選擇圖片") {
-                showPhotoLibraryPicker = true
-            }
-            Button("從「檔案」選擇圖片") {
-                showDocumentImagePicker = true
-            }
-            if library.hasCustomCover(for: work) {
-                Button("恢復預設封面", role: .destructive) {
-                    let restored = library.removeCustomCover(for: work)
-                    engine.updateCover(forWorkID: work.id, coverURL: restored)
-                    refreshAmbientPalette()
-                }
-            }
-            Button("取消", role: .cancel) {}
-        }
-        .confirmationDialog("確定要刪除此作品？", isPresented: $showDeleteConfirmDialog, titleVisibility: .visible) {
-            Button(liveWork.isRemote ? "從 App 列表隱藏（保留伺服器檔案）" : "僅從 App 移除（保留檔案）", role: .destructive) {
-                engine.stopIfPlaying(workID: liveWork.id)
-                library.removeWorkFromLibrary(liveWork)
-                dismiss()
-            }
-            if !liveWork.isRemote {
-                Button("永久刪除整個作品資料夾", role: .destructive) {
-                    engine.stopIfPlaying(workID: liveWork.id)
-                    library.deleteWorkPermanently(liveWork)
-                    dismiss()
-                }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("「\(liveWork.title)」")
-        }
-        .confirmationDialog(offlineCacheDialogTitle, isPresented: $showOfflineCacheDialog, titleVisibility: .visible) {
-            let status = cacheObserver.offlineCacheStatus(for: liveWork, preferredAudio: engine.preferredAudioSource)
-            if status == .notCached {
-                Button("快取音軌與字幕（省空間）") {
-                    cacheObserver.startOfflineDownload(
-                        for: liveWork,
-                        preferredAudio: engine.preferredAudioSource,
-                        includeVideos: false
-                    )
-                }
-                if liveWork.hasAnyVideo {
-                    Button("快取音軌＋字幕影片（完整離線）") {
-                        cacheObserver.startOfflineDownload(
-                            for: liveWork,
-                            preferredAudio: engine.preferredAudioSource,
-                            includeVideos: true
-                        )
+        .background(
+            Color.clear
+                .confirmationDialog("設定作品封面", isPresented: $showCoverSourceDialog, titleVisibility: .visible) {
+                    Button("從相簿選擇圖片") {
+                        showPhotoLibraryPicker = true
                     }
+                    Button("從「檔案」選擇圖片") {
+                        showDocumentImagePicker = true
+                    }
+                    if library.hasCustomCover(for: liveWork) {
+                        Button("恢復預設封面", role: .destructive) {
+                            let restored = library.removeCustomCover(for: liveWork)
+                            engine.updateCover(forWorkID: liveWork.id, coverURL: restored)
+                            refreshAmbientPalette()
+                        }
+                    }
+                    Button("取消", role: .cancel) {}
                 }
-            } else if status == .cachedAudioOnly && liveWork.hasAnyVideo {
-                Button("補快取字幕影片（升級為完整離線）") {
-                    cacheObserver.startOfflineDownload(
-                        for: liveWork,
-                        preferredAudio: engine.preferredAudioSource,
-                        includeVideos: true
-                    )
+        )
+        .background(
+            Color.clear
+                .confirmationDialog("確定要刪除此作品？", isPresented: $showDeleteConfirmDialog, titleVisibility: .visible) {
+                    Button(liveWork.isRemote ? "從 App 列表隱藏（保留伺服器檔案）" : "僅從 App 移除（保留檔案）", role: .destructive) {
+                        engine.stopIfPlaying(workID: liveWork.id)
+                        library.removeWorkFromLibrary(liveWork)
+                        dismiss()
+                    }
+                    if !liveWork.isRemote {
+                        Button("永久刪除整個作品資料夾", role: .destructive) {
+                            engine.stopIfPlaying(workID: liveWork.id)
+                            library.deleteWorkPermanently(liveWork)
+                            dismiss()
+                        }
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    Text("「\(liveWork.title)」")
                 }
-            }
+        )
+        .background(
+            Color.clear
+                .confirmationDialog(offlineCacheDialogTitle, isPresented: $showOfflineCacheDialog, titleVisibility: .visible) {
+                    let status = cacheObserver.cachedOfflineStatus(for: liveWork.id)
+                    if status == .notCached {
+                        Button("快取音軌與字幕（省空間）") {
+                            cacheObserver.startOfflineDownload(
+                                for: liveWork,
+                                preferredAudio: engine.preferredAudioSource,
+                                includeVideos: false
+                            )
+                        }
+                        if liveWork.hasAnyVideo {
+                            Button("快取音軌＋字幕影片（完整離線）") {
+                                cacheObserver.startOfflineDownload(
+                                    for: liveWork,
+                                    preferredAudio: engine.preferredAudioSource,
+                                    includeVideos: true
+                                )
+                            }
+                        }
+                    } else if status == .cachedAudioOnly && liveWork.hasAnyVideo {
+                        Button("補快取字幕影片（升級為完整離線）") {
+                            cacheObserver.startOfflineDownload(
+                                for: liveWork,
+                                preferredAudio: engine.preferredAudioSource,
+                                includeVideos: true
+                            )
+                        }
+                    }
 
-            if status.isCached {
-                Button("清除此作品離線快取", role: .destructive) {
-                    Task {
-                        await cacheObserver.removeOfflinePin(for: liveWork.id)
+                    if status.isCached {
+                        Button("清除此作品離線快取", role: .destructive) {
+                            Task {
+                                await cacheObserver.removeOfflinePin(for: liveWork.id)
+                            }
+                        }
+                    }
+                    Button("取消", role: .cancel) {}
+                } message: {
+                    let status = cacheObserver.cachedOfflineStatus(for: liveWork.id)
+                    switch status {
+                    case .notCached:
+                        Text("快取後可於離線狀態收聽，且不會被自動快取清理移除。")
+                    case .cachedAudioOnly:
+                        Text("此作品的音軌已完成離線快取，無需重複快取。")
+                    case .cachedComplete:
+                        Text("此作品已完整離線快取，無需重複快取。")
                     }
                 }
-            }
-            Button("取消", role: .cancel) {}
-        } message: {
-            let status = cacheObserver.offlineCacheStatus(for: liveWork, preferredAudio: engine.preferredAudioSource)
-            switch status {
-            case .notCached:
-                Text("快取後可於離線狀態收聽，且不會被自動快取清理移除。")
-            case .cachedAudioOnly:
-                Text("此作品的音軌已完成離線快取，無需重複快取。")
-            case .cachedComplete:
-                Text("此作品已完整離線快取，無需重複快取。")
-            }
-        }
+        )
         .sheet(isPresented: $showPhotoLibraryPicker) {
             PhotoLibraryImagePicker { image in
                 applySelectedCoverImage(image)
@@ -464,14 +473,18 @@ struct WorkDetailView: View {
         }
         .onAppear {
             refreshAmbientPalette()
+            cacheObserver.refreshOfflineStatus(for: liveWork, preferredAudio: engine.preferredAudioSource)
         }
         .onChange(of: effectiveCoverURL?.absoluteString) { _ in
             refreshAmbientPalette()
         }
+        .onChange(of: cacheObserver.mediaCacheBytes) { _ in
+            cacheObserver.refreshOfflineStatus(for: liveWork, preferredAudio: engine.preferredAudioSource)
+        }
     }
 
     private var offlineCacheDialogTitle: String {
-        let status = cacheObserver.offlineCacheStatus(for: liveWork, preferredAudio: engine.preferredAudioSource)
+        let status = cacheObserver.cachedOfflineStatus(for: liveWork.id)
         switch status {
         case .notCached: return "離線快取此作品"
         case .cachedAudioOnly: return "已離線快取（音軌）"
@@ -482,7 +495,7 @@ struct WorkDetailView: View {
     @ViewBuilder
     private var remoteOfflineStatusPill: some View {
         let isDownloadingThis = (cacheObserver.downloadingWorkID == liveWork.id)
-        let status = cacheObserver.offlineCacheStatus(for: liveWork, preferredAudio: engine.preferredAudioSource)
+        let status = cacheObserver.cachedOfflineStatus(for: liveWork.id)
 
         if isDownloadingThis {
             HStack(spacing: 8) {
@@ -634,45 +647,26 @@ struct WorkDetailView: View {
     }
 
     private var appleMusicBackdrop: some View {
-        GeometryReader { geo in
-            ZStack {
-                LinearGradient(
-                    stops: [
-                        .init(color: palette.top, location: 0.0),
-                        .init(color: palette.middle, location: 0.52),
-                        .init(color: palette.bottom, location: 1.0)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-
-                if let coverURL = effectiveCoverURL {
-                    CoverImageView(
-                        url: coverURL,
-                        cornerRadius: 0,
-                        aspectRatio: 4.0 / 3.0,
-                        maxPixelSize: 160
-                    )
-                    .scaledToFill()
-                    .frame(width: geo.size.width, height: geo.size.height)
-                    .blur(radius: 72)
-                    .opacity(0.28)
-                    .clipped()
-                }
-
-                LinearGradient(
-                    colors: [
-                        Color.black.opacity(0.10),
-                        Color.black.opacity(0.22),
-                        Color.black.opacity(0.34)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            }
-            .frame(width: geo.size.width, height: geo.size.height)
-            .clipped()
-        }
+        LinearGradient(
+            stops: [
+                .init(color: palette.top, location: 0.0),
+                .init(color: palette.middle, location: 0.52),
+                .init(color: palette.bottom, location: 1.0)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+        .overlay(
+            LinearGradient(
+                colors: [
+                    Color.black.opacity(0.08),
+                    Color.black.opacity(0.20),
+                    Color.black.opacity(0.32)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
+        )
     }
 
     private func applySelectedCoverImage(_ image: UIImage) {

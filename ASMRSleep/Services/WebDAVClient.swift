@@ -6,12 +6,8 @@ final class WebDAVClient: NSObject, @unchecked Sendable {
     let config: RemoteServerConfig
     let password: String
 
-    private lazy var session: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 25
-        cfg.timeoutIntervalForResource = 60 * 60
-        return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
-    }()
+    private var session: URLSession?
+    private let sessionLock = NSLock()
 
     init(config: RemoteServerConfig, password: String) {
         self.config = config
@@ -20,7 +16,31 @@ final class WebDAVClient: NSObject, @unchecked Sendable {
     }
 
     deinit {
-        session.invalidateAndCancel()
+        close()
+    }
+
+    /// Breaks URLSession's strong retain cycle on `self` (delegate) so threads & sockets never leak!
+    func close() {
+        sessionLock.lock()
+        let active = session
+        session = nil
+        sessionLock.unlock()
+        active?.invalidateAndCancel()
+    }
+
+    private func activeSession() -> URLSession {
+        sessionLock.lock()
+        defer { sessionLock.unlock() }
+        if let existing = session {
+            return existing
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 25
+        cfg.timeoutIntervalForResource = 60 * 60
+        cfg.urlCache = nil
+        let created = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        session = created
+        return created
     }
 
     func listDirectory(path: String) async throws -> [RemoteDirectoryEntry] {
@@ -47,7 +67,7 @@ final class WebDAVClient: NSObject, @unchecked Sendable {
 
         let (data, response): (Data, URLResponse)
         do {
-            (data, response) = try await session.data(for: request)
+            (data, response) = try await activeSession().data(for: request)
         } catch let err as URLError {
             if err.code == .cancelled { throw RemoteClientError.cancelled }
             if err.code == .timedOut { throw RemoteClientError.timeout }

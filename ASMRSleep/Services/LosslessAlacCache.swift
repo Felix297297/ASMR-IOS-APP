@@ -169,12 +169,18 @@ actor LosslessAlacCache {
                 guard remaining > 0 else { break }
                 let framesToRead = AVAudioFrameCount(min(Int64(chunkFrames), remaining))
 
-                buffer.frameLength = 0
-                try inputFile.read(into: buffer, frameCount: framesToRead)
-                if buffer.frameLength == 0 {
+                let didFinishChunk: Bool = try autoreleasepool {
+                    buffer.frameLength = 0
+                    try inputFile.read(into: buffer, frameCount: framesToRead)
+                    if buffer.frameLength == 0 {
+                        return true
+                    }
+                    try outputFile.write(from: buffer)
+                    return false
+                }
+                if didFinishChunk {
                     break
                 }
-                try outputFile.write(from: buffer)
             }
         }
 

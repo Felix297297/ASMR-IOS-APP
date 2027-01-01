@@ -66,10 +66,13 @@ enum RemoteURLHelper {
         if let url = comps.url {
             return url
         }
-        // Fallback manual percent encoding
+        // Fallback manual percent encoding without force-unwrap
         let encoded = normalizeRemotePath(remotePath)
             .addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? "/"
-        return URL(string: "\(URL.remoteASMRScheme)://\(serverID.uuidString)\(encoded)")!
+        if let fallback = URL(string: "\(URL.remoteASMRScheme)://\(serverID.uuidString)\(encoded)") {
+            return fallback
+        }
+        return URL(fileURLWithPath: normalizeRemotePath(remotePath))
     }
 }
 

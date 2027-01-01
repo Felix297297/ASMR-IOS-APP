@@ -37,6 +37,7 @@ enum RemoteLibraryScanner {
 
         case .webdav:
             let client = WebDAVClient(config: config, password: password)
+            defer { client.close() }
             let entries = try await client.listDirectory(path: path)
             return filterAndSort(entries)
         }
@@ -107,6 +108,7 @@ enum RemoteLibraryScanner {
 
         func close() {
             ftpSession?.disconnect()
+            webdavClient?.close()
         }
 
         func list(_ path: String) async throws -> [RemoteDirectoryEntry] {

@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 enum AppRoute: Hashable {
     case work(WorkItem)
@@ -418,6 +419,21 @@ struct FolderManagerSheet: View {
                             .foregroundStyle(.secondary)
                     }
                     .padding(.vertical, 4)
+                }
+
+                if let crashLog = CrashLogger.readLog() {
+                    Section("異常診斷日誌") {
+                        Button {
+                            UIPasteboard.general.string = crashLog
+                        } label: {
+                            Label("複製診斷日誌", systemImage: "doc.on.doc")
+                        }
+                        Button(role: .destructive) {
+                            CrashLogger.clearLog()
+                        } label: {
+                            Label("清除診斷日誌", systemImage: "trash")
+                        }
+                    }
                 }
             }
             .navigationTitle("資料夾管理")

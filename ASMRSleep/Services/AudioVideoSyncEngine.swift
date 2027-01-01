@@ -148,6 +148,7 @@ final class AudioVideoSyncEngine: ObservableObject {
     /// Plays a work starting at `trackIndex` (default 0) and continues strictly 1 -> 2 -> 3...
     func play(work: WorkItem, startingAt trackIndex: Int = 0, enableWholeWorkShuffle: Bool? = nil) {
         guard !work.tracks.isEmpty else { return }
+        CrashLogger.breadcrumb("play work=\(work.title) trackIndex=\(trackIndex)")
         if let shuffle = enableWholeWorkShuffle {
             wholeWorkShuffleEnabled = shuffle
         }
@@ -319,6 +320,8 @@ final class AudioVideoSyncEngine: ObservableObject {
     }
 
     func seek(to seconds: TimeInterval) {
+        guard !isLoadingMedia, player.currentItem != nil, seconds.isFinite else { return }
+        CrashLogger.breadcrumb("seek to=\(seconds) dur=\(duration)")
         let clamped = min(max(seconds, 0), max(duration, 0))
         currentTime = clamped
 
@@ -343,7 +346,10 @@ final class AudioVideoSyncEngine: ObservableObject {
     }
 
     private func performDirectSeek(to seconds: TimeInterval) {
-        let targetCM = CMTime(seconds: seconds, preferredTimescale: 600)
+        guard player.currentItem != nil, seconds.isFinite else { return }
+        let safeSecs = max(0, seconds)
+        let targetCM = CMTime(seconds: safeSecs, preferredTimescale: 600)
+        guard targetCM.isValid && targetCM.isNumeric else { return }
         player.seek(to: targetCM, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
             Task { @MainActor in
                 self?.updateNowPlayingPlaybackState()
@@ -714,7 +720,8 @@ final class AudioVideoSyncEngine: ObservableObject {
             let playableAudioURL = cachedAlac ?? localAudioURL
             let usingAlac = (cachedAlac != nil)
 
-            if !usingAlac && localAudioURL.pathExtension.lowercased() == "flac" {
+            // Only convert raw .flac -> ALAC in background when no heavy offline download is competing for memory/CPU
+            if !usingAlac && localAudioURL.pathExtension.lowercased() == "flac" && RemoteCacheObserver.shared.downloadingWorkID == nil {
                 await LosslessAlacCache.shared.prepareSingleTrackInBackground(for: localAudioURL)
             } else {
                 await LosslessAlacCache.shared.cancelActiveConversion()

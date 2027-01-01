@@ -42,6 +42,7 @@ final class LibraryStore: ObservableObject {
     private var customCoverFileNames: [String: String] = [:]
     /// Auto-detected folder cover URLs (used when resetting a custom cover back to default)
     private var defaultCoverURLs: [String: URL] = [:]
+    private let persistenceQueue = DispatchQueue(label: "com.asmrsleep.libraryPersistence", qos: .utility)
 
     private struct MetadataBackupPayload: Codable {
         let favoriteWorkIDs: Set<String>
@@ -153,7 +154,7 @@ final class LibraryStore: ObservableObject {
     }
 
     func works(in playlist: WorkPlaylist) -> [WorkItem] {
-        let byID = Dictionary(uniqueKeysWithValues: works.map { ($0.id, $0) })
+        let byID = Dictionary(works.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var byMetaKey: [String: WorkItem] = [:]
         for w in works where byMetaKey[w.metadataKey] == nil {
             byMetaKey[w.metadataKey] = w
@@ -622,7 +623,35 @@ final class LibraryStore: ObservableObject {
         }
         if didUpdateCatalog {
             saveRemoteCatalogCache()
-            rebuildWorksListFromCurrentSources()
+            // Update only the single work in-place without triggering a full library rebuild during playback!
+            if let idx = works.firstIndex(where: { $0.id == workID }) {
+                let old = works[idx]
+                let updatedTracks = old.tracks.map { trk -> TrackItem in
+                    guard trk.id == trackID else { return trk }
+                    return TrackItem(
+                        id: trk.id,
+                        orderIndex: trk.orderIndex,
+                        parsedNumber: trk.parsedNumber,
+                        title: trk.title,
+                        duration: duration,
+                        audioURLs: trk.audioURLs,
+                        videoVariants: trk.videoVariants,
+                        subtitles: trk.subtitles
+                    )
+                }
+                works[idx] = WorkItem(
+                    id: old.id,
+                    title: old.title,
+                    circleName: old.circleName,
+                    folderURL: old.folderURL,
+                    rootBookmarkID: old.rootBookmarkID,
+                    coverImageURL: old.coverImageURL,
+                    dateAdded: old.dateAdded,
+                    tracks: updatedTracks,
+                    allVideos: old.allVideos,
+                    allSubtitles: old.allSubtitles
+                )
+            }
         }
     }
 
@@ -854,7 +883,40 @@ final class LibraryStore: ObservableObject {
 
         if let data = try? Data(contentsOf: remoteCatalogCacheFileURL),
            let decoded = try? JSONDecoder().decode([String: [WorkItem]].self, from: data) {
-            remoteCatalogByServerID = decoded
+            // Re-clean cached track titles with the latest FilenameParser so upgrades (like stripping `Tr_01_`) apply immediately!
+            var refreshed: [String: [WorkItem]] = [:]
+            for (serverKey, workList) in decoded {
+                refreshed[serverKey] = workList.map { work in
+                    let cleanedTracks = work.tracks.map { trk -> TrackItem in
+                        let sampleURL = trk.audioURLs[.flac] ?? trk.audioURLs[.mp3] ?? trk.audioURLs.values.first
+                        guard let fileName = sampleURL?.lastPathComponent, !fileName.isEmpty else { return trk }
+                        let reparsed = FilenameParser.parseTrackFilename(fileName)
+                        return TrackItem(
+                            id: trk.id,
+                            orderIndex: trk.orderIndex,
+                            parsedNumber: reparsed.number ?? trk.parsedNumber,
+                            title: reparsed.title,
+                            duration: trk.duration,
+                            audioURLs: trk.audioURLs,
+                            videoVariants: trk.videoVariants,
+                            subtitles: trk.subtitles
+                        )
+                    }
+                    return WorkItem(
+                        id: work.id,
+                        title: work.title,
+                        circleName: work.circleName,
+                        folderURL: work.folderURL,
+                        rootBookmarkID: work.rootBookmarkID,
+                        coverImageURL: work.coverImageURL,
+                        dateAdded: work.dateAdded,
+                        tracks: cleanedTracks,
+                        allVideos: work.allVideos,
+                        allSubtitles: work.allSubtitles
+                    )
+                }
+            }
+            remoteCatalogByServerID = refreshed
         }
 
         if let data = UserDefaults.standard.data(forKey: workDatesKey),
@@ -922,8 +984,11 @@ final class LibraryStore: ObservableObject {
             workVoiceActors: workVoiceActors,
             playlists: playlists
         )
-        if let data = try? JSONEncoder().encode(payload) {
-            try? data.write(to: metadataBackupFileURL, options: .atomic)
+        let destURL = metadataBackupFileURL
+        persistenceQueue.async {
+            if let data = try? JSONEncoder().encode(payload) {
+                try? data.write(to: destURL, options: .atomic)
+            }
         }
     }
 
@@ -986,8 +1051,12 @@ final class LibraryStore: ObservableObject {
     }
 
     private func saveRemoteCatalogCache() {
-        if let data = try? JSONEncoder().encode(remoteCatalogByServerID) {
-            try? data.write(to: remoteCatalogCacheFileURL, options: .atomic)
+        let snapshot = remoteCatalogByServerID
+        let destURL = remoteCatalogCacheFileURL
+        persistenceQueue.async {
+            if let data = try? JSONEncoder().encode(snapshot) {
+                try? data.write(to: destURL, options: .atomic)
+            }
         }
     }
 

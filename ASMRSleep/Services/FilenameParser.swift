@@ -80,23 +80,23 @@ enum FilenameParser {
         }
 
         let explicitPrefixPatterns: [String] = [
-            // track01_Title, Track 01 - Title, Tr 01 プロローグ, Tr 02「...」, Tr.01_..., ch01..., #01...
-            #"^(?:track|tr|chapter|chap|ch|part|disc|ep|no|#)\s*\.?\s*(\d{1,3})\s*(?:[_\-\.\s　：:、]+|(?=[「『【［\[（\(]|[^\x00-\x7F]))(.+)$"#,
-            // [01] Title, 【01】Title, (01) Title, [Tr 01] Title
-            #"^[\[［【\(（]\s*(?:track|tr|ch)?\s*\.?\s*(\d{1,3})\s*[\]］】\)）]\s*[_\-\.\s　：:、]*(.+)$"#
+            // track01_Title, Track 01 - Title, Tr_01_Title, Tr-01-Title, Tr 01 プロローグ, Tr 02「...」, Tr.01_..., ch01..., #01...
+            #"^(?:track|tr|chapter|chap|ch|part|disc|ep|no|#|ｔｒａｃｋ|ｔｒ|ｃｈ)[\s　._\-]*([0-9０-９]{1,3})\s*(?:[_\-\.\s　：:、]+|(?=[「『【［\[（\(]|[^\x00-\x7F]))(.+)$"#,
+            // [01] Title, 【01】Title, (01) Title, [Tr 01] Title, 【Tr_01】Title
+            #"^[\[［【\(（]\s*(?:track|tr|ch|ｔｒ)?[\s　._\-]*([0-9０-９]{1,3})\s*[\]］】\)）]\s*[_\-\.\s　：:、]*(.+)$"#
         ]
         let bareNumberPatterns: [String] = [
             // 01_Title, 01. Title, 01-Title, 01 Title
-            #"^(\d{1,3})\s*[_\-\.\s　：:、]+(.+)$"#,
+            #"^([0-9０-９]{1,3})\s*[_\-\.\s　：:、]+(.+)$"#,
             // 01Title (when digits immediately precede CJK or bracket characters)
-            #"^(\d{1,3})([^\d\s_\-\.].+)$"#
+            #"^([0-9０-９]{1,3})([^\d０-９\s_\-\.].+)$"#
         ]
 
         var detectedNumber: Int? = nil
         var strippedAny = false
 
-        // Pass 0 allows bare leading numbers (`01_...`) or explicit labels (`Tr 01 ...`).
-        // Subsequent passes ONLY peel explicit labels (`Tr 01`, `[01]`) so real titles like `2人きりの...` are never mangled!
+        // Pass 0 allows bare leading numbers (`01_...`) or explicit labels (`Tr_01_...`, `Tr 01 ...`).
+        // Subsequent passes ONLY peel explicit labels (`Tr_01`, `Tr 01`, `[01]`) so real titles like `2人きりの...` are never mangled!
         for pass in 0..<3 {
             let activePatterns = (pass == 0) ? (explicitPrefixPatterns + bareNumberPatterns) : explicitPrefixPatterns
             var matchedThisPass = false
@@ -108,7 +108,8 @@ enum FilenameParser {
                     let candidateTitle = cleanTitleText(String(working[titleRange]))
                     if !candidateTitle.isEmpty {
                         if detectedNumber == nil {
-                            detectedNumber = Int(working[numRange])
+                            let asciiDigits = String(working[numRange]).applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? String(working[numRange])
+                            detectedNumber = Int(asciiDigits)
                         }
                         working = candidateTitle
                         strippedAny = true

@@ -55,6 +55,7 @@ final class RemoteCacheObserver: ObservableObject {
 
     @Published private(set) var pinnedWorkIDs: Set<String> = []
     @Published private(set) var pinnedWorkFilesSnapshot: [String: Set<String>] = [:]
+    @Published private(set) var cachedOfflineStatusByWorkID: [String: OfflineWorkCacheStatus] = [:]
     @Published private(set) var downloadingWorkID: String?
     @Published private(set) var downloadingWorkProgress: Double = 0
     @Published private(set) var downloadingWorkStatus: String?
@@ -93,12 +94,51 @@ final class RemoteCacheObserver: ObservableObject {
         pinnedWorkIDs.contains(workID)
     }
 
-    /// Returns exact offline cache state for a remote work so already-cached works cannot be redundantly re-cached!
+    /// O(1) main-thread-safe read for SwiftUI `body` (NEVER performs disk I/O or SHA256 during view rendering!).
+    func cachedOfflineStatus(for workID: String) -> OfflineWorkCacheStatus {
+        if let cached = cachedOfflineStatusByWorkID[workID] {
+            return cached
+        }
+        return pinnedWorkIDs.contains(workID) ? .cachedAudioOnly : .notCached
+    }
+
+    /// Computes exact offline cache state off the main thread and updates `cachedOfflineStatusByWorkID`.
+    func refreshOfflineStatus(for work: WorkItem, preferredAudio: AudioSourceType) {
+        guard work.isRemote else {
+            cachedOfflineStatusByWorkID[work.id] = .cachedComplete
+            return
+        }
+        let workID = work.id
+        let isPinned = pinnedWorkIDs.contains(workID)
+        let audioURLs: [URL] = work.tracks.compactMap { $0.resolvedAudio(preferred: preferredAudio)?.url }.filter { $0.isRemoteASMRURL }
+        let videoURLs: [URL] = work.tracks.flatMap { $0.videoVariants.map(\.url) }.filter { $0.isRemoteASMRURL }
+
+        Task.detached(priority: .utility) {
+            let status: OfflineWorkCacheStatus
+            if !isPinned || audioURLs.isEmpty {
+                status = .notCached
+            } else {
+                let allAudio = audioURLs.allSatisfy { RemoteMediaCache.cachedMediaFileURLSync(for: $0) != nil }
+                if !allAudio {
+                    status = .notCached
+                } else if videoURLs.isEmpty {
+                    status = .cachedComplete
+                } else {
+                    let allVideos = videoURLs.allSatisfy { RemoteMediaCache.cachedMediaFileURLSync(for: $0) != nil }
+                    status = allVideos ? .cachedComplete : .cachedAudioOnly
+                }
+            }
+            await MainActor.run {
+                RemoteCacheObserver.shared.cachedOfflineStatusByWorkID[workID] = status
+            }
+        }
+    }
+
+    /// Returns exact offline cache state for a remote work (used on explicit button taps, never inside `body`).
     func offlineCacheStatus(for work: WorkItem, preferredAudio: AudioSourceType) -> OfflineWorkCacheStatus {
         guard work.isRemote else { return .cachedComplete }
         guard pinnedWorkIDs.contains(work.id) else { return .notCached }
 
-        // Verify all required audio files exist on disk
         let audioURLs: [URL] = work.tracks.compactMap { $0.resolvedAudio(preferred: preferredAudio)?.url }.filter { $0.isRemoteASMRURL }
         guard !audioURLs.isEmpty else { return .notCached }
         let allAudioCached = audioURLs.allSatisfy { RemoteMediaCache.cachedMediaFileURLSync(for: $0) != nil }
@@ -114,12 +154,14 @@ final class RemoteCacheObserver: ObservableObject {
 
     func clearAllMediaAndAlacCache() async {
         cancelOfflineWorkDownload()
+        cachedOfflineStatusByWorkID.removeAll()
         await RemoteMediaCache.shared.clearAllMediaCache()
         await LosslessAlacCache.shared.clearAll()
         await refreshStats()
     }
 
     func removeOfflinePin(for workID: String) async {
+        cachedOfflineStatusByWorkID[workID] = .notCached
         await RemoteMediaCache.shared.unpinAndRemoveWork(workID: workID)
         await refreshStats()
     }
@@ -243,6 +285,7 @@ final class RemoteCacheObserver: ObservableObject {
                 self?.offlineWorkTask = nil
             }
             await self?.refreshStats()
+            self?.refreshOfflineStatus(for: work, preferredAudio: preferredAudio)
         }
     }
 
@@ -330,7 +373,7 @@ actor RemoteMediaCache {
     // MARK: - Server Registry & Config
 
     func updateServers(_ servers: [RemoteServerConfig]) {
-        serversByID = Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0) })
+        serversByID = Dictionary(servers.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
     }
 
     func updateMaxCacheBytes(_ bytes: Int64) {
@@ -621,6 +664,7 @@ actor RemoteMediaCache {
 
         case .webdav:
             let client = WebDAVClient(config: server, password: password)
+            defer { client.close() }
             try await client.downloadFile(remotePath: remotePath, to: destination, onProgress: onProgress)
         }
     }
