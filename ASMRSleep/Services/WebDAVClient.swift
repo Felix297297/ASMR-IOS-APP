@@ -88,9 +88,12 @@ final class WebDAVClient: NSObject, @unchecked Sendable {
     }
 
     /// Streams directly to disk via `URLSessionDownloadTask` (uses <5 MB RAM even for multi-GB works, preventing iOS OOM crashes).
+    /// When `useBackgroundSession` is true (offline work caching), uses Apple's out-of-process background URLSession so
+    /// downloads continue uninterrupted even when the user swipes out of the app or locks their screen!
     func downloadFile(
         remotePath: String,
         to destinationURL: URL,
+        useBackgroundSession: Bool = false,
         onProgress: @escaping @Sendable (Int64, Int64?) -> Void
     ) async throws {
         guard let url = buildEndpointURL(remotePath: RemoteURLHelper.normalizeRemotePath(remotePath)) else {
@@ -100,6 +103,16 @@ final class WebDAVClient: NSObject, @unchecked Sendable {
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
         applyAuthHeader(to: &request)
+
+        if useBackgroundSession {
+            try await BackgroundWebDAVDownloader.shared.download(
+                request: request,
+                to: destinationURL,
+                allowInsecureTLS: config.allowInsecureTLS,
+                onProgress: onProgress
+            )
+            return
+        }
 
         let downloader = WebDAVFileDownloader(
             allowInsecureTLS: config.allowInsecureTLS,

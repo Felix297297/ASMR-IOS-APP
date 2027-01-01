@@ -407,8 +407,11 @@ enum RemoteLibraryScanner {
         batchOffsetIndex: Int
     ) async throws -> WorkItem? {
         let folderName = RemoteURLHelper.lastPathComponent(of: workPath)
-        let (inlineCircle, parsedWorkTitle) = FilenameParser.splitCircleAndWorkTitle(from: folderName)
-        let circleName = resolveCircleName(workPath: workPath, rootPath: rootPath, inlineCircle: inlineCircle)
+        let (circleName, parsedWorkTitle) = resolveCircleAndTitle(
+            workPath: workPath,
+            rootPath: rootPath,
+            folderName: folderName
+        )
 
         var harvested = HarvestedRemoteContent()
         try await harvestWorkFolder(
@@ -643,30 +646,36 @@ enum RemoteLibraryScanner {
         )
     }
 
-    private static func resolveCircleName(workPath: String, rootPath: String, inlineCircle: String?) -> String {
-        if let inlineCircle, !inlineCircle.isEmpty {
-            return inlineCircle
-        }
-
+    /// Always prefers the Level-1 parent bracketed folder (e.g. `【オトヨメ】`) as Circle Name so
+    /// marketing brackets at the start of Level-2 work names (e.g. `【たっぷり無声音×耳奥舐め】...`) stay in the Work Title!
+    private static func resolveCircleAndTitle(workPath: String, rootPath: String, folderName: String) -> (circle: String, title: String) {
         let parentPath = RemoteURLHelper.parentDirectory(of: workPath)
         let parentName = RemoteURLHelper.lastPathComponent(of: parentPath)
 
-        if let bracketed = FilenameParser.extractBracketedCircle(from: parentName) {
-            return bracketed
+        // 1. Level-1 bracketed Circle folder ALWAYS wins (e.g. `【オトヨメ】/【たっぷり無声音×耳奥舐め】お耳焦らし...`)
+        if let parentBracketed = FilenameParser.extractBracketedCircle(from: parentName) {
+            return (parentBracketed, folderName)
         }
 
+        // 2. If root itself is a bracketed Circle folder
         if parentPath == rootPath {
             let rootName = RemoteURLHelper.lastPathComponent(of: rootPath)
             if let rootBracketed = FilenameParser.extractBracketedCircle(from: rootName) {
-                return rootBracketed
+                return (rootBracketed, folderName)
             }
+        }
+
+        // 3. Only when there is NO Level-1 circle folder, check if the work folder itself is `[Circle] WorkTitle`
+        let (inlineCircle, splitTitle) = FilenameParser.splitCircleAndWorkTitle(from: folderName)
+        if let inlineCircle, !inlineCircle.isEmpty {
+            return (inlineCircle, splitTitle)
         }
 
         let ignoredRoots: Set<String> = ["", "ASMR", "Works", "Downloads", "sda1", "sda2", "sdb1", "sdb2", "NVME USB 3.2"]
         if parentPath != rootPath, !ignoredRoots.contains(parentName) {
-            return parentName
+            return (parentName, folderName)
         }
-        return "未分類社團"
+        return ("未分類社團", folderName)
     }
 
     private static func sortMediaURLs(_ urls: [URL]) -> [URL] {

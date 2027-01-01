@@ -883,7 +883,7 @@ final class LibraryStore: ObservableObject {
 
         if let data = try? Data(contentsOf: remoteCatalogCacheFileURL),
            let decoded = try? JSONDecoder().decode([String: [WorkItem]].self, from: data) {
-            // Re-clean cached track titles with the latest FilenameParser so upgrades (like stripping `Tr_01_`) apply immediately!
+            // Re-clean cached track titles AND fix Level-1 circle names immediately on upgrade without needing rescan!
             var refreshed: [String: [WorkItem]] = [:]
             for (serverKey, workList) in decoded {
                 refreshed[serverKey] = workList.map { work in
@@ -902,10 +902,26 @@ final class LibraryStore: ObservableObject {
                             subtitles: trk.subtitles
                         )
                     }
+
+                    // Re-verify Level-1 parent folder bracketed circle name (e.g. `【オトヨメ】`)
+                    var resolvedCircle = work.circleName
+                    var resolvedTitle = work.title
+                    if let remotePath = work.folderURL.remoteASMRPath {
+                        let parentPath = RemoteURLHelper.parentDirectory(of: remotePath)
+                        let parentName = RemoteURLHelper.lastPathComponent(of: parentPath)
+                        if let parentBracketed = FilenameParser.extractBracketedCircle(from: parentName) {
+                            resolvedCircle = parentBracketed
+                            let rawFolderName = RemoteURLHelper.lastPathComponent(of: remotePath)
+                            if !rawFolderName.isEmpty {
+                                resolvedTitle = rawFolderName
+                            }
+                        }
+                    }
+
                     return WorkItem(
                         id: work.id,
-                        title: work.title,
-                        circleName: work.circleName,
+                        title: resolvedTitle,
+                        circleName: resolvedCircle,
                         folderURL: work.folderURL,
                         rootBookmarkID: work.rootBookmarkID,
                         coverImageURL: work.coverImageURL,

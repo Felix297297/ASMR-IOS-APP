@@ -305,11 +305,9 @@ enum LibraryScanner {
         existingDateMap: [String: Date],
         batchOffsetIndex: Int
     ) async -> WorkItem? {
-        let (inlineCircle, parsedWorkTitle) = FilenameParser.splitCircleAndWorkTitle(from: workDir.lastPathComponent)
-        let circleName = resolveCircleName(
+        let (circleName, parsedWorkTitle) = resolveCircleAndTitle(
             workDir: workDir,
-            rootURL: rootURL,
-            inlineCircle: inlineCircle
+            rootURL: rootURL
         )
 
         var harvested = HarvestedWorkContent()
@@ -560,32 +558,35 @@ enum LibraryScanner {
         )
     }
 
-    private static func resolveCircleName(workDir: URL, rootURL: URL, inlineCircle: String?) -> String {
-        if let inlineCircle, !inlineCircle.isEmpty {
-            return inlineCircle
-        }
-
+    /// Always prefers Level-1 bracketed parent folder (`【オトヨメ】`) over catchphrase brackets inside Level-2 work titles.
+    private static func resolveCircleAndTitle(workDir: URL, rootURL: URL) -> (circle: String, title: String) {
+        let folderName = workDir.lastPathComponent
         let parentDir = workDir.deletingLastPathComponent()
         let parentName = parentDir.lastPathComponent
 
-        if let bracketed = FilenameParser.extractBracketedCircle(from: parentName) {
-            return bracketed
+        if let parentBracketed = FilenameParser.extractBracketedCircle(from: parentName) {
+            return (parentBracketed, folderName)
         }
 
         if parentDir.standardizedFileURL.path == rootURL.standardizedFileURL.path {
             if let rootBracketed = FilenameParser.extractBracketedCircle(from: rootURL.lastPathComponent) {
-                return rootBracketed
+                return (rootBracketed, folderName)
             }
+        }
+
+        let (inlineCircle, splitTitle) = FilenameParser.splitCircleAndWorkTitle(from: folderName)
+        if let inlineCircle, !inlineCircle.isEmpty {
+            return (inlineCircle, splitTitle)
         }
 
         let ignoredRootNames: Set<String> = ["Documents", "Works", "ASMR", "ASMRSleep", "Downloads", "iCloud Drive"]
         if parentDir.standardizedFileURL.path != rootURL.standardizedFileURL.path,
            !ignoredRootNames.contains(parentName),
            !parentName.isEmpty {
-            return parentName
+            return (parentName, folderName)
         }
 
-        return "未分類社團"
+        return ("未分類社團", folderName)
     }
 
     private static func sortMediaURLs(_ urls: [URL]) -> [URL] {

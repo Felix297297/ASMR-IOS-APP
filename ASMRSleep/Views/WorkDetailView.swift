@@ -102,13 +102,13 @@ struct WorkDetailView: View {
 
                     // Work Title, Circle Name & Format Metadata
                     VStack(spacing: 6) {
-                        Text(work.title)
+                        Text(liveWork.title)
                             .font(.title3.weight(.bold))
                             .foregroundStyle(.white)
                             .multilineTextAlignment(.center)
                             .padding(.horizontal, 24)
 
-                        Text(work.circleName)
+                        Text(liveWork.circleName)
                             .font(.subheadline.weight(.medium))
                             .foregroundStyle(.white.opacity(0.84))
                             .lineLimit(1)
