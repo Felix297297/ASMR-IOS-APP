@@ -27,12 +27,10 @@ struct FullPlayerView: View {
     @State private var dragSeekValue: Double = 0
     @State private var isDraggingSlider: Bool = false
 
-    /// Whether the bottom-right button should act as the Subtitle/台本 switcher (Image 4/5 no-video works or while viewing subtitles)
+    /// Only converts the bottom-right button into the Subtitle switcher while actively viewing subtitles (`isSubtitleModeEnabled`).
+    /// Otherwise (viewing Cover Art or Video), the bottom-right button is ALWAYS the pure Audio Track / Quality switcher (無損 / MP3 / noSE).
     private var shouldBottomRightSwitchSubtitles: Bool {
-        if engine.isSubtitleModeEnabled {
-            return true
-        }
-        return !engine.hasCurrentTrackOrWorkVideo && engine.hasCurrentTrackOrWorkSubtitles
+        engine.isSubtitleModeEnabled
     }
 
     var body: some View {
@@ -711,12 +709,11 @@ struct FullPlayerView: View {
         }
     }
 
-    /// Bottom-right button converted into Subtitle/台本 switcher when viewing subtitles or on Image 4/5 no-video works!
+    /// Bottom-right button converted into Subtitle/台本 switcher ONLY while actively viewing subtitles!
     private var subtitleSwitcherMenuButton: some View {
         let trackSubs = engine.currentTrack?.subtitles ?? []
         let trackSubIDs = Set(trackSubs.map(\.id))
         let otherWorkSubs = (engine.currentWork?.allSubtitles ?? []).filter { !trackSubIDs.contains($0.id) }
-        let availableAudio = engine.currentTrack?.availableAudioSources ?? []
 
         return Menu {
             if !trackSubs.isEmpty {
@@ -725,7 +722,7 @@ struct FullPlayerView: View {
                         Button {
                             engine.selectSubtitle(sub)
                         } label: {
-                            let label = "[\(sub.sourceLabel)] \(sub.displayLabel)"
+                            let label = formattedSubtitleMenuLabel(sub)
                             if engine.isSubtitleModeEnabled && engine.selectedSubtitle?.id == sub.id {
                                 Label(label, systemImage: "checkmark")
                             } else {
@@ -742,7 +739,7 @@ struct FullPlayerView: View {
                         Button {
                             engine.selectSubtitle(sub)
                         } label: {
-                            let label = "[\(sub.sourceLabel)] \(sub.displayLabel)"
+                            let label = formattedSubtitleMenuLabel(sub)
                             if engine.isSubtitleModeEnabled && engine.selectedSubtitle?.id == sub.id {
                                 Label(label, systemImage: "checkmark")
                             } else {
@@ -753,57 +750,39 @@ struct FullPlayerView: View {
                 }
             }
 
-            if engine.isSubtitleModeEnabled {
-                Section {
-                    Button {
-                        engine.toggleSubtitleMode()
-                    } label: {
-                        Label("切回封面顯示", systemImage: "photo")
-                    }
-                }
-            }
-
-            if availableAudio.count > 1 {
-                Section("切換音質 / noSE") {
-                    ForEach(availableAudio) { source in
-                        Button {
-                            engine.selectAudioSource(source)
-                        } label: {
-                            if engine.activeAudioSource == source {
-                                Label(source.displayName, systemImage: "checkmark")
-                            } else {
-                                Text(source.displayName)
-                            }
-                        }
-                    }
+            Section {
+                Button {
+                    engine.toggleSubtitleMode()
+                } label: {
+                    Label("切回封面顯示", systemImage: "photo")
                 }
             }
         } label: {
             HStack(spacing: 5) {
-                if engine.isSwitchingAudioFormat {
-                    ProgressView()
-                        .scaleEffect(0.65)
-                        .tint(.white)
-                } else {
-                    Image(systemName: "captions.bubble.fill")
-                        .font(.system(size: 11, weight: .bold))
-                }
+                Image(systemName: "captions.bubble.fill")
+                    .font(.system(size: 11, weight: .bold))
                 Text(engine.selectedSubtitle?.sourceLabel ?? "字幕")
                     .font(.caption.weight(.bold))
                     .lineLimit(1)
             }
-            .foregroundStyle(engine.isSubtitleModeEnabled ? .black : .white)
+            .foregroundStyle(.black)
             .padding(.horizontal, 11)
             .padding(.vertical, 7)
             .background(
                 Capsule()
-                    .fill(engine.isSubtitleModeEnabled ? Color.white : Color.white.opacity(0.16))
+                    .fill(Color.white)
                     .overlay(
                         Capsule()
                             .strokeBorder(.white.opacity(0.28), lineWidth: 0.75)
                     )
             )
         }
+    }
+
+    private func formattedSubtitleMenuLabel(_ sub: SubtitleItem) -> String {
+        let ext = sub.url.pathExtension.lowercased()
+        let extSuffix = ext.isEmpty ? "" : " (.\(ext))"
+        return "[\(sub.sourceLabel)] \(sub.displayLabel)\(extSuffix)"
     }
 
     private var audioSourceMenuButton: some View {
@@ -820,16 +799,6 @@ struct FullPlayerView: View {
                         } else {
                             Text(source.displayName)
                         }
-                    }
-                }
-            }
-
-            if engine.hasCurrentTrackOrWorkSubtitles {
-                Section {
-                    Button {
-                        showSubtitlePickerSheet = true
-                    } label: {
-                        Label("切換至字幕 / 台本閱讀", systemImage: "captions.bubble")
                     }
                 }
             }
@@ -858,8 +827,8 @@ struct FullPlayerView: View {
                     )
             )
         }
-        .disabled(available.count <= 1 && !engine.hasCurrentTrackOrWorkSubtitles)
-        .opacity(available.count <= 1 && !engine.hasCurrentTrackOrWorkSubtitles ? 0.65 : 1.0)
+        .disabled(available.count <= 1)
+        .opacity(available.count <= 1 ? 0.65 : 1.0)
     }
 
     // MARK: - Long-Press Video Variant Picker Sheet

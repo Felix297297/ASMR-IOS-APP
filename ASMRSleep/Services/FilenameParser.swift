@@ -226,7 +226,12 @@ enum FilenameParser {
 
     static func isIgnoredInfoTextFile(_ fileName: String) -> Bool {
         let lower = fileName.lowercased()
-        let ignored = ["readme", "read_me", "credit", "license", "お読みください", "はじめにお読みください", "說明", "说明", "注意事項"]
+        let ignored = [
+            "readme", "read_me", "credit", "license",
+            "お読みください", "はじめにお読みください", "はじめに",
+            "おまけについて", "について", "クレジット", "プロフィール",
+            "關於附錄", "关于附录", "說明", "说明", "注意事項", "注意事项"
+        ]
         return ignored.contains(where: { lower.contains($0) })
     }
 
