@@ -7,6 +7,7 @@ struct RemoteServerManagerSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var editingServer: RemoteServerConfig?
+    @State private var browsingSource: FileBrowserSource?
     @State private var showAddServer: Bool = false
     @State private var scanningServerID: UUID?
     @State private var statusBanner: String?
@@ -66,6 +67,21 @@ struct RemoteServerManagerSheet: View {
                                 .buttonStyle(.plain)
 
                                 Spacer()
+
+                                Button {
+                                    let pw = RemotePasswordStore.loadPassword(for: server.id)
+                                    browsingSource = .remote(
+                                        config: server,
+                                        password: pw,
+                                        initialPath: server.normalizedBasePath
+                                    )
+                                } label: {
+                                    Image(systemName: "folder")
+                                        .font(.body.weight(.medium))
+                                        .foregroundStyle(Color.accentColor)
+                                        .padding(.horizontal, 4)
+                                }
+                                .buttonStyle(.plain)
 
                                 Button {
                                     rescan(server)
@@ -157,6 +173,9 @@ struct RemoteServerManagerSheet: View {
                     statusBanner = "已更新「\(server.name)」，掃描到 \(count) 部作品。"
                 }
                 .environmentObject(library)
+            }
+            .sheet(item: $browsingSource) { source in
+                FullFileBrowserSheet(source: source)
             }
             .confirmationDialog("確定要清空所有已快取的媒體與無損檔案？", isPresented: $showClearCacheConfirm, titleVisibility: .visible) {
                 Button("立即清空快取", role: .destructive) {
@@ -308,7 +327,7 @@ struct RemoteServerEditorSheet: View {
                         errorMessage = nil
                         showFolderBrowser = true
                     } label: {
-                        Label("連線測試並瀏覽資料夾", systemImage: "folder.badge.questionmark")
+                        Label("瀏覽資料夾全部檔案與圖片", systemImage: "folder.fill")
                             .font(.subheadline.weight(.semibold))
                     }
                     .disabled(host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
@@ -345,13 +364,16 @@ struct RemoteServerEditorSheet: View {
                 }
             }
             .sheet(isPresented: $showFolderBrowser) {
-                RemoteFolderBrowserSheet(
-                    config: draftConfig,
-                    password: password,
-                    initialPath: RemoteURLHelper.normalizeRemotePath(basePath)
-                ) { pickedPath in
-                    basePath = pickedPath
-                }
+                FullFileBrowserSheet(
+                    source: .remote(
+                        config: draftConfig,
+                        password: password,
+                        initialPath: RemoteURLHelper.normalizeRemotePath(basePath)
+                    ),
+                    onSelectRemoteScanPath: { pickedPath in
+                        basePath = pickedPath
+                    }
+                )
             }
             .onAppear {
                 if let existing {

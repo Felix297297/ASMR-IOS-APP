@@ -20,6 +20,8 @@ struct ContentView: View {
     @State private var showFolderPicker: Bool = false
     @State private var showFolderManager: Bool = false
     @State private var showServerManager: Bool = false
+    @State private var activeFileBrowserSource: FileBrowserSource?
+    @State private var showBrowserSourcePicker: Bool = false
     @State private var showFullPlayer: Bool = false
 
     var body: some View {
@@ -180,6 +182,9 @@ struct ContentView: View {
                     },
                     onOpenServerManager: {
                         showServerManager = true
+                    },
+                    onOpenFileBrowser: {
+                        openActiveFolderBrowser()
                     }
                 )
                 .zIndex(10)
@@ -212,6 +217,17 @@ struct ContentView: View {
         .sheet(isPresented: $showServerManager) {
             RemoteServerManagerSheet()
                 .environmentObject(library)
+        }
+        .sheet(item: $activeFileBrowserSource) { source in
+            FullFileBrowserSheet(source: source)
+        }
+        .confirmationDialog("選擇要瀏覽的資料夾", isPresented: $showBrowserSourcePicker, titleVisibility: .visible) {
+            ForEach(library.availableBrowserSources()) { src in
+                Button(src.displayTitle) {
+                    activeFileBrowserSource = src
+                }
+            }
+            Button("取消", role: .cancel) {}
         }
         .sheet(isPresented: $showSleepTimerSheet) {
             SleepTimerSheetView()
@@ -247,6 +263,20 @@ struct ContentView: View {
                 library?.recordTrackDuration(duration, trackID: trackID, workID: workID)
             }
             await library.rescanLibrary()
+        }
+    }
+
+    private func openActiveFolderBrowser() {
+        let sources = library.availableBrowserSources()
+        if sources.count == 1, let only = sources.first {
+            activeFileBrowserSource = only
+        } else if !sources.isEmpty {
+            // If user only has 1 remote server and no imported folders (only default local Works), open the remote server directly!
+            if library.remoteServers.count == 1 && library.importedFolders.isEmpty, let first = sources.first {
+                activeFileBrowserSource = first
+            } else {
+                showBrowserSourcePicker = true
+            }
         }
     }
 

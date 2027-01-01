@@ -12,6 +12,7 @@ struct SideDrawerView: View {
     let onAddFolder: () -> Void
     let onOpenFolderManager: () -> Void
     let onOpenServerManager: () -> Void
+    let onOpenFileBrowser: () -> Void
 
     var body: some View {
         ZStack(alignment: .trailing) {
@@ -103,6 +104,24 @@ struct SideDrawerView: View {
                             .overlay(Color.white.opacity(0.10))
                             .padding(.vertical, 10)
                             .padding(.horizontal, 18)
+
+                        // Full Folder & Image Browser
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                isPresented = false
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                                onOpenFileBrowser()
+                            }
+                        } label: {
+                            drawerActionRowContent(
+                                icon: "photo.on.rectangle.angled",
+                                title: "瀏覽資料夾與圖片",
+                                badge: nil,
+                                isHighlighted: false
+                            )
+                        }
+                        .buttonStyle(.plain)
 
                         // Home Server & Cache Manager (FTP / WebDAV)
                         Button {

@@ -26,6 +26,8 @@
 	<true/>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>ASMR Sleep 需要存取區域網路以連線至遠端伺服器播放音訊與影片。</string>
+	<key>NSPhotoLibraryAddUsageDescription</key>
+	<string>ASMR Sleep 需要相簿權限以將瀏覽中的圖片儲存至您的相簿。</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsArbitraryLoads</key>

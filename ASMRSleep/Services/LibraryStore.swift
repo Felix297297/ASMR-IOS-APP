@@ -576,6 +576,37 @@ final class LibraryStore: ObservableObject {
         rebuildWorksListFromCurrentSources()
     }
 
+    /// Returns all currently active browsable root sources (remote servers + imported folders + local Works).
+    func availableBrowserSources() -> [FileBrowserSource] {
+        var result: [FileBrowserSource] = []
+        for server in remoteServers {
+            let pw = RemotePasswordStore.loadPassword(for: server.id)
+            result.append(.remote(config: server, password: pw, initialPath: server.normalizedBasePath))
+        }
+        for folder in importedFolders {
+            if let url = resolveAndActivateBookmark(folder) {
+                result.append(.local(rootURL: url, initialURL: url, title: folder.displayName))
+            }
+        }
+        let worksDir = localDocumentsURL.appendingPathComponent("Works", isDirectory: true)
+        result.append(.local(rootURL: worksDir, initialURL: worksDir, title: "本機 Works 資料夾"))
+        return result
+    }
+
+    func browserSource(for work: WorkItem) -> FileBrowserSource? {
+        if work.isRemote {
+            guard let serverID = work.remoteServerID,
+                  let server = remoteServers.first(where: { $0.id == serverID }),
+                  let remotePath = work.folderURL.remoteASMRPath else {
+                return nil
+            }
+            let pw = RemotePasswordStore.loadPassword(for: serverID)
+            return .remote(config: server, password: pw, initialPath: remotePath)
+        } else {
+            return .local(rootURL: work.folderURL, initialURL: work.folderURL, title: work.title)
+        }
+    }
+
     /// Updates and persists a remote track's discovered duration once loaded/played.
     func recordTrackDuration(_ duration: TimeInterval, trackID: String, workID: String) {
         guard duration.isFinite && duration > 0.5 else { return }

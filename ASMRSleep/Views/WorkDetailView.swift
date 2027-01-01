@@ -26,6 +26,7 @@ struct WorkDetailView: View {
     @State private var showTagEditor: Bool = false
     @State private var showVoiceActorEditor: Bool = false
     @State private var showPlaylistPicker: Bool = false
+    @State private var workBrowserSource: FileBrowserSource?
 
     private var liveWork: WorkItem {
         library.works.first(where: { $0.id == work.id }) ?? work
@@ -297,6 +298,12 @@ struct WorkDetailView: View {
                         Label("加入播放列表", systemImage: "text.badge.plus")
                     }
 
+                    Button {
+                        workBrowserSource = library.browserSource(for: liveWork)
+                    } label: {
+                        Label("瀏覽作品全部檔案與圖片", systemImage: "folder")
+                    }
+
                     Menu {
                         Button {
                             showPhotoLibraryPicker = true
@@ -470,6 +477,14 @@ struct WorkDetailView: View {
         .sheet(isPresented: $showPlaylistPicker) {
             AddWorkToPlaylistSheet(workID: work.id)
                 .environmentObject(library)
+        }
+        .sheet(item: $workBrowserSource) { source in
+            FullFileBrowserSheet(
+                source: source,
+                onSetImageAsCover: { image in
+                    applySelectedCoverImage(image)
+                }
+            )
         }
         .onAppear {
             refreshAmbientPalette()

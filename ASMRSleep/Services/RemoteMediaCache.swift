@@ -705,6 +705,49 @@ actor RemoteMediaCache {
         }
     }
 
+    // MARK: - Ad-Hoc Remote File Resolution (Works Even Before Server Is Saved!)
+
+    func resolveAdHocFileURL(
+        config: RemoteServerConfig,
+        password: String,
+        remotePath: String,
+        isImage: Bool
+    ) async throws -> URL {
+        let virtualURL = RemoteURLHelper.makeURL(serverID: config.id, remotePath: remotePath)
+        let dir = isImage ? Self.coverCacheDirectory : Self.mediaCacheDirectory
+        let destination = dir.appendingPathComponent(Self.hashedFileName(for: virtualURL))
+        if FileManager.default.fileExists(atPath: destination.path) {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
+            return destination
+        }
+
+        if isImage {
+            await acquireCoverSlot()
+            defer {
+                Task { await self.releaseCoverSlot() }
+            }
+            if FileManager.default.fileExists(atPath: destination.path) {
+                return destination
+            }
+        }
+
+        try await Self.performRawDownload(
+            server: config,
+            password: password,
+            remotePath: remotePath,
+            destination: destination,
+            useBackgroundSession: false,
+            onProgress: { _, _ in }
+        )
+
+        if isImage {
+            evictCoverCacheIfNeeded(maxBytes: 180_000_000)
+        } else {
+            evictMediaCacheIfNeeded(protecting: [destination.lastPathComponent])
+        }
+        return destination
+    }
+
     // MARK: - Raw Transport Dispatch
 
     private static func performRawDownload(
