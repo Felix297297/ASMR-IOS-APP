@@ -240,8 +240,8 @@ enum RemoteServerProtocol: String, CaseIterable, Codable, Hashable, Identifiable
 
     var displayName: String {
         switch self {
-        case .ftp: return "FTP（ASUS 路由器推薦）"
-        case .webdav: return "WebDAV（NAS / 網盤）"
+        case .ftp: return "FTP"
+        case .webdav: return "WebDAV"
         }
     }
 

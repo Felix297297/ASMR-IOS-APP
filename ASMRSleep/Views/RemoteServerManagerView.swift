@@ -32,7 +32,7 @@ struct RemoteServerManagerSheet: View {
                             Text("尚未連接任何伺服器")
                                 .font(.subheadline.weight(.medium))
                                 .foregroundStyle(.secondary)
-                            Text("連接插喺 ASUS 路由器嘅外接 SSD 後，電腦瞓覺關機都可以經屋企 Wi-Fi 暢聽 1TB 無損 ASMR，完全唔塞爆 iPhone 空間。")
+                            Text("連接屋企路由器、電腦或 NAS 後，經屋企 Wi-Fi 即可暢聽全部 ASMR 作品，唔會塞爆手機空間。")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -142,18 +142,6 @@ struct RemoteServerManagerSheet: View {
                 } footer: {
                     Text("播放屋企伺服器作品時只會暫存當前音軌並預載下一軌，超過上限會自動清除最舊快取（手動「快取離線」嘅作品唔會被自動刪除）。")
                 }
-
-                // Section 3: Quick ASUS Router Guide
-                Section("ASUS 路由器（RT-AC87U 等）快速設定") {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("1. 登入路由器後台（192.168.1.1）→「USB 相關應用」→「伺服器中心」→「以 FTP 分享磁碟」。")
-                        Text("2. 開啟「啟用 FTP」，將「啟用 WAN 連線」保持關閉（只限屋企內網 100% 安全），「字元格式」選 UTF-8。")
-                        Text("3. 展開磁碟權限確認 admin 有 R/W 權限並套用，再按上方「新增屋企伺服器」連線即用！")
-                    }
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 4)
-                }
             }
             .navigationTitle("屋企伺服器與快取")
             .navigationBarTitleDisplayMode(.inline)
@@ -185,7 +173,7 @@ struct RemoteServerManagerSheet: View {
                 }
                 Button("取消", role: .cancel) {}
             } message: {
-                Text("只會清除手機內的暫存檔，不會刪除您路由器硬碟上的任何原始作品。")
+                Text("只會清除手機內的暫存檔，不會刪除您伺服器上的任何原始作品。")
             }
             .task {
                 await cacheObserver.refreshStats()
@@ -217,7 +205,7 @@ struct RemoteServerEditorSheet: View {
     @EnvironmentObject private var library: LibraryStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var name: String = "ASUS 路由器 SSD"
+    @State private var name: String = "屋企伺服器"
     @State private var protocolType: RemoteServerProtocol = .ftp
     @State private var host: String = "192.168.1.1"
     @State private var portText: String = "21"
@@ -254,7 +242,7 @@ struct RemoteServerEditorSheet: View {
         NavigationStack {
             Form {
                 Section("基本資訊") {
-                    TextField("伺服器名稱（例：ASUS 路由器 SSD）", text: $name)
+                    TextField("伺服器名稱（例：屋企伺服器）", text: $name)
 
                     Picker("連線協定", selection: $protocolType) {
                         ForEach(RemoteServerProtocol.allCases) { proto in
