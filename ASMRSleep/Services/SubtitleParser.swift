@@ -68,39 +68,124 @@ enum SubtitleParser {
         return idx
     }
 
-    // MARK: - Encoding Detection (UTF-8 / UTF-16 / Shift-JIS / Big5 / GB18030)
+    // MARK: - Encoding Detection (BOM -> UTF-8 -> NUL-verified UTF-16 -> CP932/Shift-JIS -> Big5 -> GB18030 -> EUC-JP)
 
     private static func readTextAutoEncoding(url: URL) -> String? {
         guard let data = try? Data(contentsOf: url), !data.isEmpty else { return nil }
+        return decodeTextData(data)
+    }
 
-        // 1. UTF-8 (most common for .vtt and modern DLsite scripts)
+    static func decodeTextData(_ data: Data) -> String {
+        let bytes = [UInt8](data)
+
+        // 1. Explicit BOM checks first (unambiguous)
+        if bytes.count >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+            if let s = String(data: data.dropFirst(3), encoding: .utf8) {
+                return s
+            }
+        }
+        if bytes.count >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+            if let s = String(data: data.dropFirst(2), encoding: .utf16LittleEndian) {
+                return s
+            }
+        }
+        if bytes.count >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+            if let s = String(data: data.dropFirst(2), encoding: .utf16BigEndian) {
+                return s
+            }
+        }
+
+        // 2. Strict UTF-8 (handles modern scripts & .vtt cleanly; rejects Shift-JIS / Big5 / GBK)
         if let utf8 = String(data: data, encoding: .utf8) {
             return utf8.replacingOccurrences(of: "\u{FEFF}", with: "")
         }
 
-        // 2. UTF-16
-        if let utf16 = String(data: data, encoding: .utf16) {
-            return utf16.replacingOccurrences(of: "\u{FEFF}", with: "")
+        // 3. BOM-less UTF-16 ONLY when significant NUL (0x00) bytes appear in even or odd lanes!
+        //    Prevents String(data:encoding:.utf16) from mis-decoding even-length Shift-JIS Japanese files as UTF-16BE mojibake!
+        if bytes.count >= 4 && bytes.count % 2 == 0 {
+            let samplePairs = min(bytes.count / 2, 512)
+            var evenNuls = 0
+            var oddNuls = 0
+            for i in 0..<samplePairs {
+                if bytes[i * 2] == 0 { evenNuls += 1 }
+                if bytes[i * 2 + 1] == 0 { oddNuls += 1 }
+            }
+            if oddNuls > samplePairs / 8 && oddNuls > evenNuls * 3 {
+                if let le = String(data: data, encoding: .utf16LittleEndian) {
+                    return le.replacingOccurrences(of: "\u{FEFF}", with: "")
+                }
+            }
+            if evenNuls > samplePairs / 8 && evenNuls > oddNuls * 3 {
+                if let be = String(data: data, encoding: .utf16BigEndian) {
+                    return be.replacingOccurrences(of: "\u{FEFF}", with: "")
+                }
+            }
         }
 
-        // 3. Shift-JIS (classic Japanese DLsite .txt scripts)
-        if let sjis = String(data: data, encoding: .shiftJIS) {
-            return sjis
+        // 4. Score legacy CJK encodings (Windows Japanese CP932 / Shift-JIS, Big5, GB18030, EUC-JP)
+        //    kCFStringEncodingDOSJapanese (0x0420) = Windows CP932 (superset of Shift-JIS used by DLsite .txt files)
+        let cp932Enc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(0x0420)))
+        let big5Enc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.big5.rawValue)))
+        let gbEnc = String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
+
+        let candidates: [(encoding: String.Encoding, priorityBonus: Int)] = [
+            (cp932Enc, 4),
+            (.shiftJIS, 3),
+            (big5Enc, 1),
+            (gbEnc, 1),
+            (.japaneseEUC, 0)
+        ]
+
+        var bestString: String?
+        var bestScore = Int.min
+
+        for candidate in candidates {
+            guard let decoded = String(data: data, encoding: candidate.encoding) else { continue }
+            let score = naturalCJKScore(decoded) + candidate.priorityBonus
+            if score > bestScore {
+                bestScore = score
+                bestString = decoded
+            }
         }
 
-        // 4. Big5 (Traditional Chinese)
-        let big5Enc = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.big5.rawValue))
-        if let big5 = String(data: data, encoding: String.Encoding(rawValue: big5Enc)) {
-            return big5
-        }
-
-        // 5. GB18030 (Simplified Chinese)
-        let gbEnc = CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue))
-        if let gb = String(data: data, encoding: String.Encoding(rawValue: gbEnc)) {
-            return gb
+        if let bestString {
+            return bestString
         }
 
         return String(decoding: data, as: UTF8.self)
+    }
+
+    private static func naturalCJKScore(_ text: String) -> Int {
+        var score = 0
+        var kanaCount = 0
+        var sampleCount = 0
+        for scalar in text.unicodeScalars {
+            sampleCount += 1
+            if sampleCount > 2000 { break }
+            let v = scalar.value
+            if v == 0xFFFD {
+                score -= 20
+            } else if v < 0x20 && v != 0x09 && v != 0x0A && v != 0x0D {
+                score -= 10
+            } else if (0x3040...0x309F).contains(v) || (0x30A0...0x30FF).contains(v) {
+                kanaCount += 1
+                score += 6
+            } else if (0xFF61...0xFF9F).contains(v) {
+                score -= 3
+            } else if (0x3000...0x303F).contains(v) || (0xFF01...0xFF60).contains(v) {
+                score += 3
+            } else if (0x4E00...0x9FFF).contains(v) {
+                score += 2
+            } else if (0x20...0x7E).contains(v) || v == 0x0A || v == 0x0D || v == 0x09 {
+                score += 1
+            } else if (0xE000...0xF8FF).contains(v) {
+                score -= 8
+            }
+        }
+        if kanaCount >= 3 {
+            score += 40
+        }
+        return score
     }
 
     // MARK: - WebVTT & SRT Parser
