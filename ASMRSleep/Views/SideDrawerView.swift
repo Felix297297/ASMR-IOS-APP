@@ -253,6 +253,8 @@ struct SideDrawerView: View {
             let secs = engine.sleepTimerRemainingSeconds ?? 0
             let mins = max(1, Int(ceil(Double(secs) / 60.0)))
             return "\(mins)m"
+        case .scheduledTime(_, let hour, let minute):
+            return String(format: "%02d:%02d", hour, minute)
         case .endOfTrack:
             return "軌末"
         case .endOfWork:
@@ -261,33 +263,154 @@ struct SideDrawerView: View {
     }
 }
 
-/// Dedicated Sleep Timer sheet accessible from the Side Drawer's "睡眠模式" button.
+/// Dedicated Sleep Timer sheet accessible from the Side Drawer's "睡眠模式" button and FullPlayerView.
 struct SleepTimerSheetView: View {
     @EnvironmentObject private var engine: AudioVideoSyncEngine
     @Environment(\.dismiss) private var dismiss
 
-    private let minutePresets = [15, 30, 45, 60, 90, 120]
+    private let minutePresets = [15, 30, 45, 60]
+    @State private var scheduledClockDate: Date = SleepTimerSheetView.defaultClockDate()
+
+    private static func defaultClockDate() -> Date {
+        let target = Date().addingTimeInterval(30 * 60)
+        return Calendar.current.date(bySetting: .second, value: 0, of: target) ?? target
+    }
+
+    private var selectedHourMinute: (hour: Int, minute: Int) {
+        let comps = Calendar.current.dateComponents([.hour, .minute], from: scheduledClockDate)
+        return (comps.hour ?? 0, comps.minute ?? 0)
+    }
+
+    private var resolvedScheduledDate: Date {
+        let hm = selectedHourMinute
+        return AudioVideoSyncEngine.nextScheduledStopDate(hour: hm.hour, minute: hm.minute)
+    }
+
+    private var resolvedDayPrefix: String {
+        Calendar.current.isDateInToday(resolvedScheduledDate) ? "今日" : "明日"
+    }
+
+    private var resolvedClockLabel: String {
+        let hm = selectedHourMinute
+        return String(format: "%02d:%02d", hm.hour, hm.minute)
+    }
+
+    private var resolvedRelativeSummary: String {
+        let remaining = max(60, resolvedScheduledDate.timeIntervalSinceNow)
+        return TimeFormatterHelper.formatDurationSummary(remaining)
+    }
+
+    private var activeTimerStatusText: String? {
+        switch engine.sleepTimerMode {
+        case .off:
+            return nil
+        case .countdown:
+            let secs = max(0, engine.sleepTimerRemainingSeconds ?? 0)
+            return "倒數停止中 · 剩餘 \(TimeFormatterHelper.format(TimeInterval(secs)))"
+        case .scheduledTime(let targetDate, let hour, let minute):
+            let dayText = Calendar.current.isDateInToday(targetDate) ? "今日" : "明日"
+            let clock = String(format: "%02d:%02d", hour, minute)
+            let secs = max(0, engine.sleepTimerRemainingSeconds ?? 0)
+            return "定點停止：\(dayText) \(clock)（剩餘 \(TimeFormatterHelper.format(TimeInterval(secs)))）"
+        case .endOfTrack:
+            return "已設定：本音軌結束後停止"
+        case .endOfWork:
+            return "已設定：本作品結束後停止"
+        }
+    }
 
     var body: some View {
         NavigationStack {
             List {
-                Section("定時停止播放（最後 5 秒柔和淡出）") {
-                    ForEach(minutePresets, id: \.self) { mins in
-                        Button {
-                            engine.setSleepTimer(minutes: mins)
-                            dismiss()
-                        } label: {
-                            HStack {
-                                Label("\(mins) 分鐘", systemImage: "moon.zzz")
-                                    .foregroundStyle(.primary)
-                                Spacer()
-                                if case .countdown(_, let total) = engine.sleepTimerMode, total == mins {
-                                    Image(systemName: "checkmark")
-                                        .foregroundStyle(Color.accentColor)
-                                }
+                if let statusText = activeTimerStatusText {
+                    Section {
+                        HStack(spacing: 10) {
+                            Image(systemName: "moon.zzz.fill")
+                                .foregroundStyle(Color.accentColor)
+                            Text(statusText)
+                                .font(.subheadline.weight(.medium).monospacedDigit())
+                                .foregroundStyle(.primary)
+                            Spacer(minLength: 8)
+                            Button("關閉", role: .destructive) {
+                                engine.clearSleepTimer()
                             }
+                            .font(.subheadline.weight(.semibold))
+                            .buttonStyle(.borderless)
                         }
                     }
+                }
+
+                Section("倒數停止（最後 5 秒柔和淡出）") {
+                    HStack(spacing: 10) {
+                        ForEach(minutePresets, id: \.self) { mins in
+                            let isSelected: Bool = {
+                                if case .countdown(_, let total) = engine.sleepTimerMode {
+                                    return total == mins
+                                }
+                                return false
+                            }()
+
+                            Button {
+                                engine.setSleepTimer(minutes: mins)
+                                dismiss()
+                            } label: {
+                                VStack(spacing: 2) {
+                                    Text("\(mins)")
+                                        .font(.title3.weight(.bold).monospacedDigit())
+                                    Text("分鐘")
+                                        .font(.caption2.weight(.medium))
+                                }
+                                .foregroundStyle(isSelected ? Color.white : Color.primary)
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 12)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .fill(isSelected ? Color.accentColor : Color.white.opacity(0.08))
+                                )
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                    .padding(.vertical, 4)
+                    .listRowInsets(EdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 12))
+                }
+
+                Section {
+                    HStack {
+                        Spacer(minLength: 0)
+                        DatePicker(
+                            "",
+                            selection: $scheduledClockDate,
+                            displayedComponents: .hourAndMinute
+                        )
+                        .datePickerStyle(.wheel)
+                        .labelsHidden()
+                        .environment(\.locale, Locale(identifier: "en_GB"))
+                        Spacer(minLength: 0)
+                    }
+                    .listRowInsets(EdgeInsets(top: 2, leading: 8, bottom: 2, trailing: 8))
+
+                    Button {
+                        let hm = selectedHourMinute
+                        engine.setSleepTimer(hour: hm.hour, minute: hm.minute)
+                        dismiss()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Label("設定於 \(resolvedDayPrefix) \(resolvedClockLabel) 停止", systemImage: "clock.badge.checkmark")
+                                .font(.body.weight(.semibold).monospacedDigit())
+                                .foregroundStyle(Color.accentColor)
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                                .layoutPriority(1)
+                            Spacer(minLength: 4)
+                            Text("約 \(resolvedRelativeSummary) 後")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                } header: {
+                    Text("定點時間停止")
                 }
 
                 Section("按作品進度停止") {
@@ -343,6 +466,15 @@ struct SleepTimerSheetView: View {
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .preferredColorScheme(.dark)
+        .onAppear {
+            if case .scheduledTime(let targetDate, _, _) = engine.sleepTimerMode {
+                scheduledClockDate = targetDate
+            } else {
+                scheduledClockDate = Self.defaultClockDate()
+            }
+        }
+        .presentationDetents([.fraction(0.82), .large])
+        .presentationDragIndicator(.visible)
     }
 }

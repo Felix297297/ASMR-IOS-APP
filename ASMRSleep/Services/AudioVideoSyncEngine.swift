@@ -541,21 +541,52 @@ final class AudioVideoSyncEngine: ObservableObject {
     // MARK: - Sleep Timer
 
     func setSleepTimer(minutes: Int) {
-        let end = Date().addingTimeInterval(TimeInterval(minutes * 60))
-        sleepTimerMode = .countdown(endDate: end, totalMinutes: minutes)
-        sleepTimerRemainingSeconds = minutes * 60
+        let clamped = max(1, minutes)
+        let end = Date().addingTimeInterval(TimeInterval(clamped * 60))
+        player.volume = 1.0
+        sleepTimerMode = .countdown(endDate: end, totalMinutes: clamped)
+        sleepTimerRemainingSeconds = clamped * 60
+        startSleepTimerTick()
+    }
+
+    /// Computes the next upcoming wall-clock occurrence for `(hour, minute)` (today if >5s ahead, otherwise tomorrow).
+    static func nextScheduledStopDate(hour: Int, minute: Int, from now: Date = Date()) -> Date {
+        let calendar = Calendar.current
+        var components = calendar.dateComponents([.year, .month, .day], from: now)
+        components.hour = min(max(hour, 0), 23)
+        components.minute = min(max(minute, 0), 59)
+        components.second = 0
+
+        if let todayCandidate = calendar.date(from: components),
+           todayCandidate.timeIntervalSince(now) > 5 {
+            return todayCandidate
+        }
+
+        let base = calendar.date(from: components) ?? now
+        return calendar.date(byAdding: .day, value: 1, to: base) ?? now.addingTimeInterval(3600)
+    }
+
+    func setSleepTimer(hour: Int, minute: Int) {
+        let clampedHour = min(max(hour, 0), 23)
+        let clampedMinute = min(max(minute, 0), 59)
+        let targetDate = Self.nextScheduledStopDate(hour: clampedHour, minute: clampedMinute)
+        player.volume = 1.0
+        sleepTimerMode = .scheduledTime(targetDate: targetDate, hour: clampedHour, minute: clampedMinute)
+        sleepTimerRemainingSeconds = max(1, Int(ceil(targetDate.timeIntervalSinceNow)))
         startSleepTimerTick()
     }
 
     func setSleepTimerEndOfTrack() {
         sleepTimerCancellable?.cancel()
         sleepTimerRemainingSeconds = nil
+        player.volume = 1.0
         sleepTimerMode = .endOfTrack
     }
 
     func setSleepTimerEndOfWork() {
         sleepTimerCancellable?.cancel()
         sleepTimerRemainingSeconds = nil
+        player.volume = 1.0
         sleepTimerMode = .endOfWork
     }
 
@@ -572,14 +603,14 @@ final class AudioVideoSyncEngine: ObservableObject {
             .autoconnect()
             .sink { [weak self] _ in
                 guard let self else { return }
-                guard case .countdown(let endDate, _) = self.sleepTimerMode else {
+                guard let endDate = self.sleepTimerMode.scheduledEndDate else {
                     self.sleepTimerCancellable?.cancel()
                     return
                 }
                 let remaining = endDate.timeIntervalSinceNow
                 if remaining <= 0 {
-                    self.clearSleepTimer()
                     self.pause()
+                    self.clearSleepTimer()
                 } else {
                     self.sleepTimerRemainingSeconds = Int(ceil(remaining))
                     if remaining <= 5.0 && self.isPlaying {

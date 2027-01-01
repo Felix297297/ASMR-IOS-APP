@@ -22,6 +22,7 @@ struct FullPlayerView: View {
     @State private var enteredFullscreenByRotation: Bool = false
     @State private var showVideoVariantSheet: Bool = false
     @State private var showSubtitlePickerSheet: Bool = false
+    @State private var showSleepTimerSheet: Bool = false
 
     @State private var dragSeekValue: Double = 0
     @State private var isDraggingSlider: Bool = false
@@ -120,6 +121,9 @@ struct FullPlayerView: View {
         }
         .sheet(isPresented: $showSubtitlePickerSheet) {
             subtitlePickerSheet
+        }
+        .sheet(isPresented: $showSleepTimerSheet) {
+            SleepTimerSheetView()
         }
     }
 
@@ -355,17 +359,51 @@ struct FullPlayerView: View {
 
             // Sleep Timer Menu Button
             Menu {
-                Section("睡眠定時停止") {
-                    Button("15 分鐘") { engine.setSleepTimer(minutes: 15) }
-                    Button("30 分鐘") { engine.setSleepTimer(minutes: 30) }
-                    Button("45 分鐘") { engine.setSleepTimer(minutes: 45) }
-                    Button("60 分鐘") { engine.setSleepTimer(minutes: 60) }
-                    Button("90 分鐘") { engine.setSleepTimer(minutes: 90) }
+                Section("倒數停止") {
+                    ForEach([15, 30, 45, 60], id: \.self) { mins in
+                        Button {
+                            engine.setSleepTimer(minutes: mins)
+                        } label: {
+                            if case .countdown(_, let total) = engine.sleepTimerMode, total == mins {
+                                Label("\(mins) 分鐘", systemImage: "checkmark")
+                            } else {
+                                Text("\(mins) 分鐘")
+                            }
+                        }
+                    }
                 }
 
-                Section {
-                    Button("本音軌結束後停止") { engine.setSleepTimerEndOfTrack() }
-                    Button("本作品結束後停止") { engine.setSleepTimerEndOfWork() }
+                Section("定點時間") {
+                    Button {
+                        showSleepTimerSheet = true
+                    } label: {
+                        if let clock = engine.sleepTimerMode.formattedClockTime {
+                            Label("定點停止：\(clock)（更改…）", systemImage: "clock.badge.checkmark")
+                        } else {
+                            Label("設定定點停止時間…", systemImage: "clock")
+                        }
+                    }
+                }
+
+                Section("按作品進度") {
+                    Button {
+                        engine.setSleepTimerEndOfTrack()
+                    } label: {
+                        if engine.sleepTimerMode == .endOfTrack {
+                            Label("本音軌結束後停止", systemImage: "checkmark")
+                        } else {
+                            Text("本音軌結束後停止")
+                        }
+                    }
+                    Button {
+                        engine.setSleepTimerEndOfWork()
+                    } label: {
+                        if engine.sleepTimerMode == .endOfWork {
+                            Label("本作品結束後停止", systemImage: "checkmark")
+                        } else {
+                            Text("本作品結束後停止")
+                        }
+                    }
                 }
 
                 if engine.sleepTimerMode.isActive {
@@ -440,6 +478,14 @@ struct FullPlayerView: View {
             let secs = engine.sleepTimerRemainingSeconds ?? 0
             let mins = max(1, Int(ceil(Double(secs) / 60.0)))
             Text("\(mins)m")
+                .font(.caption.weight(.bold).monospacedDigit())
+                .foregroundStyle(.black)
+                .padding(.horizontal, 10)
+                .frame(height: 34)
+                .background(Color.white, in: Capsule())
+
+        case .scheduledTime(_, let hour, let minute):
+            Text(String(format: "%02d:%02d", hour, minute))
                 .font(.caption.weight(.bold).monospacedDigit())
                 .foregroundStyle(.black)
                 .padding(.horizontal, 10)

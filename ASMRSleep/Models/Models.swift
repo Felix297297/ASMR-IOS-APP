@@ -340,11 +340,32 @@ enum RemoteClientError: LocalizedError {
 enum SleepTimerMode: Equatable, Hashable {
     case off
     case countdown(endDate: Date, totalMinutes: Int)
+    case scheduledTime(targetDate: Date, hour: Int, minute: Int)
     case endOfTrack
     case endOfWork
 
     var isActive: Bool {
         self != .off
+    }
+
+    var scheduledEndDate: Date? {
+        switch self {
+        case .countdown(let endDate, _):
+            return endDate
+        case .scheduledTime(let targetDate, _, _):
+            return targetDate
+        case .off, .endOfTrack, .endOfWork:
+            return nil
+        }
+    }
+
+    var formattedClockTime: String? {
+        switch self {
+        case .scheduledTime(_, let hour, let minute):
+            return String(format: "%02d:%02d", hour, minute)
+        default:
+            return nil
+        }
     }
 }
 
