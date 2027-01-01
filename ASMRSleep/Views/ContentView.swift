@@ -287,7 +287,7 @@ struct ContentView: View {
                 Button {
                     showServerManager = true
                 } label: {
-                    Label("連接屋企伺服器 (FTP / WebDAV)", systemImage: "externaldrive.connected.to.line.below")
+                    Label("連接遠端伺服器 (FTP / WebDAV)", systemImage: "externaldrive.connected.to.line.below")
                 }
 
                 Button {
@@ -320,7 +320,7 @@ struct ContentView: View {
                         .fill(Color(uiColor: .secondarySystemBackground))
                 )
             }
-            .accessibilityLabel("新增資料夾或屋企伺服器")
+            .accessibilityLabel("新增資料夾或遠端伺服器")
 
             // Top-Right Three-Lines Hamburger Menu Button (`≡`) -> opens Image 2 Side Drawer!
             Button {
@@ -368,7 +368,7 @@ struct FolderManagerSheet: View {
                     Button {
                         onOpenServerManager()
                     } label: {
-                        Label("屋企伺服器與快取管理 (FTP / WebDAV)", systemImage: "externaldrive.connected.to.line.below")
+                        Label("遠端伺服器與快取管理 (FTP / WebDAV)", systemImage: "externaldrive.connected.to.line.below")
                             .font(.body.weight(.semibold))
                     }
                 }

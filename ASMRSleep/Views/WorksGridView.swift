@@ -144,7 +144,7 @@ struct WorksGridView: View {
                         Button {
                             onAddServerTap()
                         } label: {
-                            Label("連接屋企伺服器 (FTP / WebDAV)", systemImage: "externaldrive.connected.to.line.below")
+                            Label("連接遠端伺服器 (FTP / WebDAV)", systemImage: "externaldrive.connected.to.line.below")
                                 .font(.subheadline.weight(.semibold))
                                 .padding(.horizontal, 22)
                                 .padding(.vertical, 12)

@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Manages home FTP / WebDAV servers (e.g. ASUS RT-AC87U USB SSD) and bounded rolling local cache.
+/// Manages remote FTP / WebDAV servers and bounded rolling local cache.
 struct RemoteServerManagerSheet: View {
     @EnvironmentObject private var library: LibraryStore
     @ObservedObject private var cacheObserver = RemoteCacheObserver.shared
@@ -17,26 +17,20 @@ struct RemoteServerManagerSheet: View {
     var body: some View {
         NavigationStack {
             List {
-                // Section 1: Home / Remote Servers
+                // Section 1: Remote Servers
                 Section {
                     Button {
                         showAddServer = true
                     } label: {
-                        Label("新增屋企伺服器 (FTP / WebDAV)", systemImage: "plus.circle.fill")
+                        Label("新增遠端伺服器 (FTP / WebDAV)", systemImage: "plus.circle.fill")
                             .font(.body.weight(.semibold))
                             .foregroundStyle(Color.accentColor)
                     }
 
                     if library.remoteServers.isEmpty {
-                        VStack(alignment: .leading, spacing: 6) {
-                            Text("尚未連接任何伺服器")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.secondary)
-                            Text("連接屋企路由器、電腦或 NAS 後，經屋企 Wi-Fi 即可暢聽全部 ASMR 作品，唔會塞爆手機空間。")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        .padding(.vertical, 4)
+                        Text("尚未連接任何伺服器")
+                            .font(.subheadline)
+                            .foregroundStyle(.secondary)
                     } else {
                         ForEach(library.remoteServers) { server in
                             HStack(spacing: 12) {
@@ -97,7 +91,7 @@ struct RemoteServerManagerSheet: View {
                         }
                     }
                 } header: {
-                    Text("屋企伺服器 / 遠端磁碟")
+                    Text("遠端伺服器")
                 } footer: {
                     if let statusBanner {
                         Text(statusBanner)
@@ -138,12 +132,12 @@ struct RemoteServerManagerSheet: View {
                     }
                     .disabled((cacheObserver.mediaCacheBytes + cacheObserver.alacCacheBytes) == 0)
                 } header: {
-                    Text("本機快取管理（保護手機空間）")
+                    Text("本機快取管理")
                 } footer: {
-                    Text("播放屋企伺服器作品時只會暫存當前音軌並預載下一軌，超過上限會自動清除最舊快取（手動「快取離線」嘅作品唔會被自動刪除）。")
+                    Text("超過上限會自動清除最舊快取，已離線快取的作品不會被自動刪除。")
                 }
             }
-            .navigationTitle("屋企伺服器與快取")
+            .navigationTitle("遠端伺服器與快取")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
@@ -205,13 +199,13 @@ struct RemoteServerEditorSheet: View {
     @EnvironmentObject private var library: LibraryStore
     @Environment(\.dismiss) private var dismiss
 
-    @State private var name: String = "屋企伺服器"
+    @State private var name: String = ""
     @State private var protocolType: RemoteServerProtocol = .ftp
-    @State private var host: String = "192.168.1.1"
-    @State private var portText: String = "21"
-    @State private var username: String = "admin"
+    @State private var host: String = ""
+    @State private var portText: String = ""
+    @State private var username: String = ""
     @State private var password: String = ""
-    @State private var basePath: String = "/"
+    @State private var basePath: String = ""
     @State private var useHTTPS: Bool = true
     @State private var allowInsecureTLS: Bool = true
 
@@ -219,16 +213,25 @@ struct RemoteServerEditorSheet: View {
     @State private var errorMessage: String?
     @State private var showFolderBrowser: Bool = false
 
+    private var defaultPortForCurrentProtocol: Int {
+        switch protocolType {
+        case .ftp: return 21
+        case .webdav: return useHTTPS ? 443 : 80
+        }
+    }
+
     private var parsedPort: Int {
-        Int(portText.trimmingCharacters(in: .whitespaces)) ?? protocolType.defaultPort
+        Int(portText.trimmingCharacters(in: .whitespaces)) ?? defaultPortForCurrentProtocol
     }
 
     private var draftConfig: RemoteServerConfig {
-        RemoteServerConfig(
+        let trimmedHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return RemoteServerConfig(
             id: existing?.id ?? UUID(),
-            name: name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? host : name.trimmingCharacters(in: .whitespacesAndNewlines),
+            name: trimmedName.isEmpty ? trimmedHost : trimmedName,
             protocolType: protocolType,
-            host: host.trimmingCharacters(in: .whitespacesAndNewlines),
+            host: trimmedHost,
             port: parsedPort,
             username: username.trimmingCharacters(in: .whitespacesAndNewlines),
             basePath: RemoteURLHelper.normalizeRemotePath(basePath),
@@ -242,29 +245,20 @@ struct RemoteServerEditorSheet: View {
         NavigationStack {
             Form {
                 Section("基本資訊") {
-                    TextField("伺服器名稱（例：屋企伺服器）", text: $name)
+                    TextField("伺服器名稱（選填）", text: $name)
 
                     Picker("連線協定", selection: $protocolType) {
                         ForEach(RemoteServerProtocol.allCases) { proto in
                             Text(proto.displayName).tag(proto)
                         }
                     }
-                    .onChange(of: protocolType) { newProto in
-                        if existing == nil {
-                            if newProto == .ftp {
-                                portText = "21"
-                            } else {
-                                portText = useHTTPS ? "443" : "80"
-                            }
-                        }
-                    }
                 }
 
                 Section("伺服器連線") {
                     HStack {
-                        Text("主機 IP")
+                        Text("主機位址")
                             .frame(width: 72, alignment: .leading)
-                        TextField("192.168.1.1", text: $host)
+                        TextField("IP 或網域", text: $host)
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
                             .disableAutocorrection(true)
@@ -273,26 +267,21 @@ struct RemoteServerEditorSheet: View {
                     HStack {
                         Text("連接埠")
                             .frame(width: 72, alignment: .leading)
-                        TextField("21", text: $portText)
+                        TextField("\(defaultPortForCurrentProtocol)", text: $portText)
                             .keyboardType(.numberPad)
                     }
 
                     if protocolType == .webdav {
                         Toggle("使用 HTTPS 加密", isOn: $useHTTPS)
-                            .onChange(of: useHTTPS) { newVal in
-                                if portText == "443" || portText == "80" {
-                                    portText = newVal ? "443" : "80"
-                                }
-                            }
                         if useHTTPS {
-                            Toggle("允許自簽 SSL 憑證（內網路由器／NAS）", isOn: $allowInsecureTLS)
+                            Toggle("允許自簽 SSL 憑證", isOn: $allowInsecureTLS)
                         }
                     }
 
                     HStack {
                         Text("帳號")
                             .frame(width: 72, alignment: .leading)
-                        TextField("admin（匿名可留空）", text: $username)
+                        TextField("選填", text: $username)
                             .textInputAutocapitalization(.never)
                             .disableAutocorrection(true)
                     }
@@ -300,17 +289,17 @@ struct RemoteServerEditorSheet: View {
                     HStack {
                         Text("密碼")
                             .frame(width: 72, alignment: .leading)
-                        SecureField("輸入路由器登入密碼", text: $password)
+                        SecureField("選填", text: $password)
                             .textInputAutocapitalization(.never)
                             .disableAutocorrection(true)
                     }
                 }
 
-                Section {
+                Section("資料夾路徑") {
                     HStack {
                         Text("掃描路徑")
                             .frame(width: 72, alignment: .leading)
-                        TextField("/ 或 /ASMR", text: $basePath)
+                        TextField("/", text: $basePath)
                             .textInputAutocapitalization(.never)
                             .disableAutocorrection(true)
                     }
@@ -323,10 +312,6 @@ struct RemoteServerEditorSheet: View {
                             .font(.subheadline.weight(.semibold))
                     }
                     .disabled(host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                } header: {
-                    Text("ASMR 資料夾路徑")
-                } footer: {
-                    Text("建議先按「連線測試並瀏覽資料夾」，直接點入你隻 400GB SSD 嘅 ASMR 資料夾再選定，唔使自己估路徑名！")
                 }
 
                 if let errorMessage {
@@ -337,7 +322,7 @@ struct RemoteServerEditorSheet: View {
                     }
                 }
             }
-            .navigationTitle(existing == nil ? "新增屋企伺服器" : "編輯伺服器")
+            .navigationTitle(existing == nil ? "新增伺服器" : "編輯伺服器")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {

@@ -115,7 +115,7 @@ struct SideDrawerView: View {
                         } label: {
                             drawerActionRowContent(
                                 icon: "externaldrive.connected.to.line.below",
-                                title: "屋企伺服器 / 快取",
+                                title: "遠端伺服器 / 快取",
                                 badge: library.remoteServers.isEmpty ? nil : "\(library.remoteServers.count)",
                                 isHighlighted: !library.remoteServers.isEmpty
                             )

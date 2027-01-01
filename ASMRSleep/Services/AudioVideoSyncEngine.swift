@@ -499,7 +499,7 @@ final class AudioVideoSyncEngine: ObservableObject {
                 } catch {
                     guard let self, self.selectedSubtitle?.id == targetID else { return }
                     self.subtitleCues = []
-                    self.plainScriptText = "無法從屋企伺服器載入字幕：\(error.localizedDescription)"
+                    self.plainScriptText = "無法從遠端伺服器載入字幕：\(error.localizedDescription)"
                     return
                 }
             } else {
@@ -636,7 +636,7 @@ final class AudioVideoSyncEngine: ObservableObject {
                 if let cached = RemoteMediaCache.cachedMediaFileURLSync(for: sourceAudioURL) {
                     localAudioURL = cached
                 } else {
-                    self.remoteLoadingStatus = "連接屋企伺服器載入 \(sourceKindBadge)…"
+                    self.remoteLoadingStatus = "連接遠端伺服器載入 \(sourceKindBadge)…"
                     self.remoteLoadingProgress = 0
                     do {
                         localAudioURL = try await RemoteMediaCache.shared.resolveMediaFileURL(

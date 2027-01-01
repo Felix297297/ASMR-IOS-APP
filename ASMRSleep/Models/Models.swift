@@ -321,8 +321,8 @@ enum RemoteClientError: LocalizedError {
         switch self {
         case .invalidConfiguration(let msg): return "伺服器設定無效：\(msg)"
         case .connectionFailed(let msg): return "無法連線至伺服器：\(msg)"
-        case .timeout: return "連線逾時，請確認手機已連上屋企 Wi-Fi 且路由器 FTP 已開啟。"
-        case .authenticationFailed: return "帳號或密碼錯誤，請檢查路由器 FTP 登入設定。"
+        case .timeout: return "連線逾時，請檢查網路連線與伺服器設定。"
+        case .authenticationFailed: return "帳號或密碼錯誤，請檢查登入資訊。"
         case .serverError(let msg): return "伺服器回應錯誤：\(msg)"
         case .cancelled: return "已取消傳輸。"
         }

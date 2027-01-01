@@ -404,7 +404,7 @@ struct WorkDetailView: View {
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("快取後即使離開屋企 Wi-Fi 都可以離線收聽，且唔會被自動快取清理刪走。")
+            Text("快取後可於離線狀態收聽，且不會被自動快取清理移除。")
         }
         .sheet(isPresented: $showPhotoLibraryPicker) {
             PhotoLibraryImagePicker { image in
@@ -483,7 +483,7 @@ struct WorkDetailView: View {
                     Image(systemName: isPinned ? "checkmark.circle.fill" : "wifi")
                         .font(.caption2.weight(.bold))
                         .foregroundStyle(isPinned ? Color(red: 0.35, green: 0.90, blue: 0.58) : .white.opacity(0.85))
-                    Text(isPinned ? "已離線快取 · 點擊管理" : "屋企伺服器 · 點擊快取離線")
+                    Text(isPinned ? "已離線快取 · 點擊管理" : "遠端伺服器 · 點擊快取離線")
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.88))
                 }
