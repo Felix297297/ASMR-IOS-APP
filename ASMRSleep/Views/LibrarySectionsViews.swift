@@ -8,8 +8,8 @@ struct FavoritesGridView: View {
     let onSelectWork: (WorkItem) -> Void
 
     private let columns: [GridItem] = [
-        GridItem(.flexible(), spacing: 14),
-        GridItem(.flexible(), spacing: 14)
+        GridItem(.flexible(), spacing: 14, alignment: .top),
+        GridItem(.flexible(), spacing: 14, alignment: .top)
     ]
 
     var body: some View {
@@ -212,8 +212,8 @@ struct PlaylistDetailView: View {
     @EnvironmentObject private var engine: AudioVideoSyncEngine
 
     private let columns: [GridItem] = [
-        GridItem(.flexible(), spacing: 14),
-        GridItem(.flexible(), spacing: 14)
+        GridItem(.flexible(), spacing: 14, alignment: .top),
+        GridItem(.flexible(), spacing: 14, alignment: .top)
     ]
 
     private var livePlaylist: WorkPlaylist? {
@@ -411,8 +411,8 @@ struct NamedGroupDetailView: View {
     @EnvironmentObject private var engine: AudioVideoSyncEngine
 
     private let columns: [GridItem] = [
-        GridItem(.flexible(), spacing: 14),
-        GridItem(.flexible(), spacing: 14)
+        GridItem(.flexible(), spacing: 14, alignment: .top),
+        GridItem(.flexible(), spacing: 14, alignment: .top)
     ]
 
     private var liveWorks: [WorkItem] {

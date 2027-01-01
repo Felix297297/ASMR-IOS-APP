@@ -176,6 +176,7 @@ enum LibraryScanner {
         var subtitleItems: [SubtitleItem] = []
         var rootImageFiles: [URL] = []
         var fallbackImageFiles: [URL] = []
+        var bonusImageFiles: [URL] = []
     }
 
     private static func harvestWorkFolder(
@@ -252,6 +253,8 @@ enum LibraryScanner {
             } else if FilenameParser.imageExtensions.contains(ext) {
                 if depth == 0 {
                     content.rootImageFiles.append(file)
+                } else if inBonus {
+                    content.bonusImageFiles.append(file)
                 } else {
                     content.fallbackImageFiles.append(file)
                 }
@@ -532,7 +535,9 @@ enum LibraryScanner {
             )
         }
 
-        let coverURL = pickBestCover(from: harvested.rootImageFiles) ?? pickBestCover(from: harvested.fallbackImageFiles)
+        let coverURL = pickBestCover(from: harvested.rootImageFiles)
+            ?? pickBestCover(from: harvested.fallbackImageFiles)
+            ?? pickBestCover(from: harvested.bonusImageFiles)
 
         let dateAdded: Date
         if let savedDate = existingDateMap[workID] {

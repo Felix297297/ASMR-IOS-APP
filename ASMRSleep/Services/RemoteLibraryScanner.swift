@@ -284,6 +284,7 @@ enum RemoteLibraryScanner {
         var subtitleItems: [SubtitleItem] = []
         var rootImageFiles: [URL] = []
         var fallbackImageFiles: [URL] = []
+        var bonusImageFiles: [URL] = []
     }
 
     private static func harvestWorkFolder(
@@ -349,6 +350,8 @@ enum RemoteLibraryScanner {
             } else if FilenameParser.imageExtensions.contains(ext) {
                 if depth == 0 {
                     content.rootImageFiles.append(remoteURL)
+                } else if inBonus {
+                    content.bonusImageFiles.append(remoteURL)
                 } else {
                     content.fallbackImageFiles.append(remoteURL)
                 }
@@ -613,7 +616,9 @@ enum RemoteLibraryScanner {
             )
         }
 
-        let coverURL = pickBestCover(from: harvested.rootImageFiles) ?? pickBestCover(from: harvested.fallbackImageFiles)
+        let coverURL = pickBestCover(from: harvested.rootImageFiles)
+            ?? pickBestCover(from: harvested.fallbackImageFiles)
+            ?? pickBestCover(from: harvested.bonusImageFiles)
 
         let dateAdded: Date
         if let savedDate = existingDateMap[workID] {
@@ -675,7 +680,10 @@ enum RemoteLibraryScanner {
 
     private static func pickBestCover(from urls: [URL]) -> URL? {
         guard !urls.isEmpty else { return nil }
-        let preferredKeywords = ["img_main", "cover", "main", "folder", "front", "jacket", "thumb", "rj"]
+        let preferredKeywords = [
+            "img_main", "main", "cover", "封面", "表紙", "ジャケット", "jacket",
+            "front", "folder", "パッケージ", "package", "thumb", "560", "rj"
+        ]
         return urls.max { a, b in
             scoreCoverName(a.lastPathComponent, keywords: preferredKeywords) < scoreCoverName(b.lastPathComponent, keywords: preferredKeywords)
         }
@@ -689,8 +697,15 @@ enum RemoteLibraryScanner {
                 score += (keywords.count - idx) * 20
             }
         }
-        if lower.contains("smp") || lower.contains("sample") {
-            score -= 10
+        let penalizedKeywords = [
+            "スマホ", "phone", "mobile", "iphone", "android",
+            "壁紙", "wallpaper", "待ち受け", "portrait", "vertical", "縦", "豎",
+            "icon", "アイコン", "banner", "logo", "smp", "sample", "特典", "omake"
+        ]
+        for bad in penalizedKeywords {
+            if lower.contains(bad) {
+                score -= 60
+            }
         }
         return score
     }

@@ -14,8 +14,8 @@ struct WorksGridView: View {
     @State private var workPendingDeletion: WorkItem?
 
     private let columns: [GridItem] = [
-        GridItem(.flexible(), spacing: 14),
-        GridItem(.flexible(), spacing: 14)
+        GridItem(.flexible(), spacing: 14, alignment: .top),
+        GridItem(.flexible(), spacing: 14, alignment: .top)
     ]
 
     var body: some View {
@@ -184,30 +184,24 @@ struct WorkCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ZStack(alignment: .bottomTrailing) {
-                CoverImageView(
-                    url: work.coverImageURL,
-                    cornerRadius: 12,
-                    aspectRatio: 4.0 / 3.0,
-                    maxPixelSize: 600
-                )
-                .shadow(color: .black.opacity(0.22), radius: 6, x: 0, y: 3)
-
+            CoverImageView(
+                url: work.coverImageURL,
+                cornerRadius: 12,
+                aspectRatio: 4.0 / 3.0,
+                maxPixelSize: 600
+            )
+            .shadow(color: .black.opacity(0.22), radius: 6, x: 0, y: 3)
+            .overlay(alignment: .topTrailing) {
                 if work.isRemote {
-                    VStack {
-                        HStack {
-                            Spacer()
-                            Image(systemName: isPinnedOffline ? "arrow.down.circle.fill" : "wifi")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundStyle(isPinnedOffline ? Color(red: 0.30, green: 0.85, blue: 0.55) : Color.white.opacity(0.88))
-                                .padding(5)
-                                .background(.black.opacity(0.55), in: Circle())
-                        }
-                        Spacer()
-                    }
-                    .padding(6)
+                    Image(systemName: isPinnedOffline ? "arrow.down.circle.fill" : "wifi")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundStyle(isPinnedOffline ? Color(red: 0.30, green: 0.85, blue: 0.55) : Color.white.opacity(0.88))
+                        .padding(5)
+                        .background(.black.opacity(0.55), in: Circle())
+                        .padding(7)
                 }
-
+            }
+            .overlay(alignment: .bottomTrailing) {
                 if isCurrentlyPlaying {
                     Image(systemName: "waveform")
                         .font(.caption2.weight(.bold))

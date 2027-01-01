@@ -28,33 +28,35 @@ struct CoverImageView: View {
     @State private var loadedImage: UIImage?
 
     var body: some View {
-        ZStack {
-            if let uiImage = loadedImage {
-                Image(uiImage: uiImage)
-                    .resizable()
-                    .scaledToFill()
-            } else {
-                LinearGradient(
-                    colors: [
-                        Color(red: 0.20, green: 0.21, blue: 0.28),
-                        Color(red: 0.12, green: 0.13, blue: 0.18)
-                    ],
-                    startPoint: .topLeading,
-                    endPoint: .bottomTrailing
-                )
-                .overlay {
-                    Image(systemName: "headphones")
-                        .font(.system(size: 28, weight: .light))
-                        .foregroundStyle(.white.opacity(0.45))
+        Color.clear
+            .aspectRatio(aspectRatio, contentMode: .fit)
+            .overlay {
+                if let uiImage = loadedImage {
+                    Image(uiImage: uiImage)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.20, green: 0.21, blue: 0.28),
+                            Color(red: 0.12, green: 0.13, blue: 0.18)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                    .overlay {
+                        Image(systemName: "headphones")
+                            .font(.system(size: 28, weight: .light))
+                            .foregroundStyle(.white.opacity(0.45))
+                    }
                 }
             }
-        }
-        .aspectRatio(aspectRatio, contentMode: .fit)
-        .clipped()
-        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .task(id: url?.absoluteString ?? "none") {
-            await loadImage()
-        }
+            .clipped()
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .contentShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .task(id: url?.absoluteString ?? "none") {
+                await loadImage()
+            }
     }
 
     private func loadImage() async {
