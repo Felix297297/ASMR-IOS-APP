@@ -284,8 +284,8 @@ enum FilenameParser {
             return .mp3
         }
 
-        // Bonus folders (e.g. `特典`, `おまけ`, `bonus`)
-        let bonusKeywords = ["特典", "おまけ", "bonus", "extra"]
+        // Bonus / Appendix folders (e.g. `特典`, `おまけ`, `附錄`, `附录`, `bonus`, `extra`)
+        let bonusKeywords = ["特典", "おまけ", "附錄", "附录", "bonus", "extra"]
         if bonusKeywords.contains(where: { lower.contains($0) }) {
             return .bonus
         }

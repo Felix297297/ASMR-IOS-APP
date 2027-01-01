@@ -302,6 +302,7 @@ enum RemoteLibraryScanner {
 
     private struct HarvestedRemoteContent {
         var audioBuckets: [AudioSourceType: [URL]] = [:]
+        var bonusAudioBuckets: [AudioSourceType: [URL]] = [:]
         var videoFiles: [URL] = []
         var subtitleItems: [SubtitleItem] = []
         var rootImageFiles: [URL] = []
@@ -332,7 +333,6 @@ enum RemoteLibraryScanner {
             let remoteURL = RemoteURLHelper.makeURL(serverID: serverID, remotePath: file.path)
 
             if FilenameParser.allAudioExtensions.contains(ext) {
-                if inBonus { continue }
                 let isLossless = FilenameParser.losslessExtensions.contains(ext)
                 let sourceType: AudioSourceType
                 if inSECut {
@@ -344,11 +344,13 @@ enum RemoteLibraryScanner {
                 } else {
                     sourceType = isLossless ? .flac : .mp3
                 }
-                content.audioBuckets[sourceType, default: []].append(remoteURL)
-            } else if FilenameParser.videoExtensions.contains(ext) {
-                if !inBonus {
-                    content.videoFiles.append(remoteURL)
+                if inBonus {
+                    content.bonusAudioBuckets[sourceType, default: []].append(remoteURL)
+                } else {
+                    content.audioBuckets[sourceType, default: []].append(remoteURL)
                 }
+            } else if FilenameParser.videoExtensions.contains(ext) {
+                content.videoFiles.append(remoteURL)
             } else if FilenameParser.timedSubtitleExtensions.contains(ext) {
                 let cleanStem = FilenameParser.stripMediaAndSubtitleExtensions(from: file.name)
                 let item = SubtitleItem(
@@ -393,6 +395,8 @@ enum RemoteLibraryScanner {
                 nextSourceLabel = "noSE"
             } else if category == .script {
                 nextSourceLabel = sub.name.count > 16 ? "台本" : sub.name
+            } else if category == .bonus {
+                nextSourceLabel = sub.name.count > 12 ? "附錄" : sub.name
             } else if depth == 0 && category == .other {
                 nextSourceLabel = "主資料夾"
             } else {
@@ -451,12 +455,15 @@ enum RemoteLibraryScanner {
         for (source, urls) in harvested.audioBuckets {
             harvested.audioBuckets[source] = sortMediaURLs(urls)
         }
+        for (source, urls) in harvested.bonusAudioBuckets {
+            harvested.bonusAudioBuckets[source] = sortMediaURLs(urls)
+        }
         let videoFiles = sortMediaURLs(harvested.videoFiles)
 
         let preferredBackboneOrder: [AudioSourceType] = [.flac, .mp3, .seCutFlac, .seCutMp3, .seCut]
-        guard let backboneSource = preferredBackboneOrder.first(where: { !(harvested.audioBuckets[$0]?.isEmpty ?? true) }),
-              let backboneURLs = harvested.audioBuckets[backboneSource],
-              !backboneURLs.isEmpty else {
+        let mainBackboneSource = preferredBackboneOrder.first(where: { !(harvested.audioBuckets[$0]?.isEmpty ?? true) })
+        let hasAnyBonusAudio = preferredBackboneOrder.contains(where: { !(harvested.bonusAudioBuckets[$0]?.isEmpty ?? true) })
+        guard mainBackboneSource != nil || hasAnyBonusAudio else {
             return nil
         }
 
@@ -474,48 +481,103 @@ enum RemoteLibraryScanner {
         }
 
         var drafts: [DraftTrack] = []
-        for (idx, url) in backboneURLs.enumerated() {
-            let parsed = FilenameParser.parseTrackFilename(url.lastPathComponent)
-            let rawStem = FilenameParser.stripMediaAndSubtitleExtensions(from: url.lastPathComponent).lowercased()
-            let trackID = "\(workID)#\(idx + 1)"
-            let savedDur = existingDurations[trackID] ?? 0
-            drafts.append(DraftTrack(
-                orderIndex: idx + 1,
-                parsed: parsed,
-                rawStem: rawStem,
-                duration: savedDur,
-                audioURLs: [backboneSource: url],
-                videos: [],
-                subtitles: []
-            ))
+        if let backboneSource = mainBackboneSource, let backboneURLs = harvested.audioBuckets[backboneSource] {
+            for (idx, url) in backboneURLs.enumerated() {
+                let parsed = FilenameParser.parseTrackFilename(url.lastPathComponent)
+                let rawStem = FilenameParser.stripMediaAndSubtitleExtensions(from: url.lastPathComponent).lowercased()
+                let trackID = "\(workID)#\(idx + 1)"
+                let savedDur = existingDurations[trackID] ?? 0
+                drafts.append(DraftTrack(
+                    orderIndex: idx + 1,
+                    parsed: parsed,
+                    rawStem: rawStem,
+                    duration: savedDur,
+                    audioURLs: [backboneSource: url],
+                    videos: [],
+                    subtitles: []
+                ))
+            }
+
+            // Align alternate audio formats (MP3, FLAC, noSE / SEcut) to backbone tracks,
+            // and append any extra single-format tracks (e.g. MP3-only tracks) instead of dropping them!
+            for source in preferredBackboneOrder where source != backboneSource {
+                guard let urls = harvested.audioBuckets[source], !urls.isEmpty else { continue }
+                let parsedOthers = urls.map { ($0, FilenameParser.parseTrackFilename($0.lastPathComponent)) }
+                var usedIndices = Set<Int>()
+                let backboneCount = drafts.count
+
+                for i in 0..<backboneCount {
+                    let target = drafts[i]
+                    var matchedIdx: Int?
+
+                    if let targetNum = target.parsed.number {
+                        matchedIdx = parsedOthers.indices.first { idx in
+                            !usedIndices.contains(idx) && parsedOthers[idx].1.number == targetNum
+                        }
+                    }
+                    if matchedIdx == nil && !target.parsed.normalizedKey.isEmpty {
+                        matchedIdx = parsedOthers.indices.first { idx in
+                            !usedIndices.contains(idx) && parsedOthers[idx].1.normalizedKey == target.parsed.normalizedKey
+                        }
+                    }
+                    if matchedIdx == nil && urls.count == backboneCount && !usedIndices.contains(i) {
+                        matchedIdx = i
+                    }
+
+                    if let idx = matchedIdx {
+                        usedIndices.insert(idx)
+                        drafts[i].audioURLs[source] = parsedOthers[idx].0
+                    }
+                }
+
+                // Append unmatched extra tracks from main buckets (e.g. MP3-only bonus tracks outside an appendix folder)
+                if source == .flac || source == .mp3 {
+                    for idx in parsedOthers.indices where !usedIndices.contains(idx) {
+                        let (url, parsed) = parsedOthers[idx]
+                        if !parsed.normalizedKey.isEmpty,
+                           let existingExtra = drafts.indices.first(where: { $0 >= backboneCount && drafts[$0].parsed.normalizedKey == parsed.normalizedKey }) {
+                            drafts[existingExtra].audioURLs[source] = url
+                        } else {
+                            let newOrder = drafts.count + 1
+                            let rawStem = FilenameParser.stripMediaAndSubtitleExtensions(from: url.lastPathComponent).lowercased()
+                            let trackID = "\(workID)#\(newOrder)"
+                            drafts.append(DraftTrack(
+                                orderIndex: newOrder,
+                                parsed: parsed,
+                                rawStem: rawStem,
+                                duration: existingDurations[trackID] ?? 0,
+                                audioURLs: [source: url],
+                                videos: [],
+                                subtitles: []
+                            ))
+                        }
+                    }
+                }
+            }
         }
 
-        // Align alternate audio formats (MP3, FLAC, noSE / SEcut) to backbone tracks
-        for (source, urls) in harvested.audioBuckets where source != backboneSource && !urls.isEmpty {
-            let parsedOthers = urls.map { ($0, FilenameParser.parseTrackFilename($0.lastPathComponent)) }
-            var usedIndices = Set<Int>()
-
-            for i in drafts.indices {
-                let target = drafts[i]
-                var matchedIdx: Int?
-
-                if let targetNum = target.parsed.number {
-                    matchedIdx = parsedOthers.indices.first { idx in
-                        !usedIndices.contains(idx) && parsedOthers[idx].1.number == targetNum
-                    }
-                }
-                if matchedIdx == nil && !target.parsed.normalizedKey.isEmpty {
-                    matchedIdx = parsedOthers.indices.first { idx in
-                        !usedIndices.contains(idx) && parsedOthers[idx].1.normalizedKey == target.parsed.normalizedKey
-                    }
-                }
-                if matchedIdx == nil && urls.count == drafts.count && !usedIndices.contains(i) {
-                    matchedIdx = i
-                }
-
-                if let idx = matchedIdx {
-                    usedIndices.insert(idx)
-                    drafts[i].audioURLs[source] = parsedOthers[idx].0
+        // Append bonus / appendix tracks (e.g. `附錄`, `おまけ`, `特典`) cleanly after main tracks!
+        let bonusStartIndex = drafts.count
+        for source in preferredBackboneOrder {
+            guard let urls = harvested.bonusAudioBuckets[source], !urls.isEmpty else { continue }
+            for url in urls {
+                let parsed = FilenameParser.parseTrackFilename(url.lastPathComponent)
+                if !parsed.normalizedKey.isEmpty,
+                   let matchIdx = drafts.indices.first(where: { $0 >= bonusStartIndex && drafts[$0].parsed.normalizedKey == parsed.normalizedKey && drafts[$0].audioURLs[source] == nil }) {
+                    drafts[matchIdx].audioURLs[source] = url
+                } else {
+                    let newOrder = drafts.count + 1
+                    let rawStem = FilenameParser.stripMediaAndSubtitleExtensions(from: url.lastPathComponent).lowercased()
+                    let trackID = "\(workID)#\(newOrder)"
+                    drafts.append(DraftTrack(
+                        orderIndex: newOrder,
+                        parsed: parsed,
+                        rawStem: rawStem,
+                        duration: existingDurations[trackID] ?? 0,
+                        audioURLs: [source: url],
+                        videos: [],
+                        subtitles: []
+                    ))
                 }
             }
         }
