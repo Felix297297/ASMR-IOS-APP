@@ -14,6 +14,7 @@ struct WorkDetailView: View {
 
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var engine: AudioVideoSyncEngine
+    @ObservedObject private var cacheObserver = RemoteCacheObserver.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var palette: ArtworkPalette = .fallback
@@ -21,12 +22,17 @@ struct WorkDetailView: View {
     @State private var showPhotoLibraryPicker: Bool = false
     @State private var showDocumentImagePicker: Bool = false
     @State private var showDeleteConfirmDialog: Bool = false
+    @State private var showOfflineCacheDialog: Bool = false
     @State private var showTagEditor: Bool = false
     @State private var showVoiceActorEditor: Bool = false
     @State private var showPlaylistPicker: Bool = false
 
+    private var liveWork: WorkItem {
+        library.works.first(where: { $0.id == work.id }) ?? work
+    }
+
     private var effectiveCoverURL: URL? {
-        library.coverURL(for: work)
+        library.coverURL(for: liveWork)
     }
 
     private var workTags: [String] {
@@ -111,6 +117,12 @@ struct WorkDetailView: View {
                             .font(.caption)
                             .foregroundStyle(.white.opacity(0.62))
                             .padding(.top, 2)
+
+                        // Remote work status & 1-tap offline cache control
+                        if liveWork.isRemote {
+                            remoteOfflineStatusPill
+                                .padding(.top, 4)
+                        }
                     }
 
                     // Action Row: ♥ Favorite | ▶ 播放 (strict 1->2->3) | + 播放列表
@@ -168,12 +180,11 @@ struct WorkDetailView: View {
                         Divider()
                             .overlay(Color.white.opacity(0.14))
 
-                        ForEach(Array(work.tracks.enumerated()), id: \.element.id) { index, track in
-                            let isThisTrackPlaying = (engine.currentWork?.id == work.id && engine.currentTrackIndex == index)
+                        ForEach(Array(liveWork.tracks.enumerated()), id: \.element.id) { index, track in
+                            let isThisTrackPlaying = (engine.currentWork?.id == liveWork.id && engine.currentTrackIndex == index)
 
                             Button {
-                                let latestWork = library.works.first(where: { $0.id == work.id }) ?? work
-                                engine.play(work: latestWork, startingAt: index)
+                                engine.play(work: liveWork, startingAt: index)
                             } label: {
                                 HStack(spacing: 14) {
                                     Group {
@@ -240,7 +251,9 @@ struct WorkDetailView: View {
                     }
                     .padding(.top, 2)
 
-                    Text("\(work.tracks.count) 個音軌，\(TimeFormatterHelper.formatDurationSummary(work.totalDuration))")
+                    Text(liveWork.totalDuration > 0
+                         ? "\(liveWork.tracks.count) 個音軌，\(TimeFormatterHelper.formatDurationSummary(liveWork.totalDuration))"
+                         : "\(liveWork.tracks.count) 個音軌")
                         .font(.footnote)
                         .foregroundStyle(.white.opacity(0.60))
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -349,19 +362,49 @@ struct WorkDetailView: View {
             Button("取消", role: .cancel) {}
         }
         .confirmationDialog("確定要刪除此作品？", isPresented: $showDeleteConfirmDialog, titleVisibility: .visible) {
-            Button("僅從 App 移除（保留檔案）", role: .destructive) {
-                engine.stopIfPlaying(workID: work.id)
-                library.removeWorkFromLibrary(work)
+            Button(liveWork.isRemote ? "從 App 列表隱藏（保留伺服器檔案）" : "僅從 App 移除（保留檔案）", role: .destructive) {
+                engine.stopIfPlaying(workID: liveWork.id)
+                library.removeWorkFromLibrary(liveWork)
                 dismiss()
             }
-            Button("永久刪除整個作品資料夾", role: .destructive) {
-                engine.stopIfPlaying(workID: work.id)
-                library.deleteWorkPermanently(work)
-                dismiss()
+            if !liveWork.isRemote {
+                Button("永久刪除整個作品資料夾", role: .destructive) {
+                    engine.stopIfPlaying(workID: liveWork.id)
+                    library.deleteWorkPermanently(liveWork)
+                    dismiss()
+                }
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("「\(work.title)」")
+            Text("「\(liveWork.title)」")
+        }
+        .confirmationDialog("離線快取此作品", isPresented: $showOfflineCacheDialog, titleVisibility: .visible) {
+            Button("快取音軌與字幕（省空間）") {
+                cacheObserver.startOfflineDownload(
+                    for: liveWork,
+                    preferredAudio: engine.preferredAudioSource,
+                    includeVideos: false
+                )
+            }
+            if liveWork.hasAnyVideo {
+                Button("快取音軌＋字幕影片（完整離線）") {
+                    cacheObserver.startOfflineDownload(
+                        for: liveWork,
+                        preferredAudio: engine.preferredAudioSource,
+                        includeVideos: true
+                    )
+                }
+            }
+            if cacheObserver.isWorkPinnedOffline(liveWork.id) {
+                Button("清除此作品離線快取", role: .destructive) {
+                    Task {
+                        await cacheObserver.removeOfflinePin(for: liveWork.id)
+                    }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("快取後即使離開屋企 Wi-Fi 都可以離線收聽，且唔會被自動快取清理刪走。")
         }
         .sheet(isPresented: $showPhotoLibraryPicker) {
             PhotoLibraryImagePicker { image in
@@ -402,8 +445,54 @@ struct WorkDetailView: View {
         .onAppear {
             refreshAmbientPalette()
         }
-        .onChange(of: effectiveCoverURL?.path) { _ in
+        .onChange(of: effectiveCoverURL?.absoluteString) { _ in
             refreshAmbientPalette()
+        }
+    }
+
+    @ViewBuilder
+    private var remoteOfflineStatusPill: some View {
+        let isDownloadingThis = (cacheObserver.downloadingWorkID == liveWork.id)
+        let isPinned = cacheObserver.isWorkPinnedOffline(liveWork.id)
+
+        if isDownloadingThis {
+            HStack(spacing: 8) {
+                ProgressView(value: cacheObserver.downloadingWorkProgress)
+                    .tint(.white)
+                    .frame(width: 72)
+                Text(cacheObserver.downloadingWorkStatus ?? "快取中…")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white)
+                Button {
+                    cacheObserver.cancelOfflineWorkDownload()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.8))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(.black.opacity(0.35), in: Capsule())
+        } else {
+            Button {
+                showOfflineCacheDialog = true
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: isPinned ? "checkmark.circle.fill" : "wifi")
+                        .font(.caption2.weight(.bold))
+                        .foregroundStyle(isPinned ? Color(red: 0.35, green: 0.90, blue: 0.58) : .white.opacity(0.85))
+                    Text(isPinned ? "已離線快取 · 點擊管理" : "屋企伺服器 · 點擊快取離線")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.white.opacity(0.88))
+                }
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
+                .background(.white.opacity(0.14), in: Capsule())
+                .overlay(Capsule().strokeBorder(.white.opacity(0.20), lineWidth: 0.5))
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -563,9 +652,20 @@ struct WorkDetailView: View {
     }
 
     private func refreshAmbientPalette() {
-        let extracted = ArtworkColorCache.shared.palette(for: effectiveCoverURL)
+        let targetURL = effectiveCoverURL
+        let extracted = ArtworkColorCache.shared.palette(for: targetURL)
         withAnimation(.easeInOut(duration: 0.35)) {
             palette = extracted
+        }
+        if let targetURL, targetURL.isRemoteASMRURL {
+            Task {
+                let asyncPalette = await ArtworkColorCache.shared.paletteAsync(for: targetURL)
+                await MainActor.run {
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        palette = asyncPalette
+                    }
+                }
+            }
         }
     }
 

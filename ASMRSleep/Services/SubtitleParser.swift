@@ -7,11 +7,15 @@ enum SubtitleContent {
 
 enum SubtitleParser {
     static func load(from item: SubtitleItem) -> SubtitleContent {
-        guard let rawText = readTextAutoEncoding(url: item.url) else {
+        load(fromURL: item.url)
+    }
+
+    static func load(fromURL url: URL) -> SubtitleContent {
+        guard let rawText = readTextAutoEncoding(url: url) else {
             return .plainText("無法讀取字幕／台本檔案。")
         }
 
-        let ext = item.url.pathExtension.lowercased()
+        let ext = url.pathExtension.lowercased()
         switch ext {
         case "vtt", "srt":
             let cues = parseVTTorSRT(rawText)

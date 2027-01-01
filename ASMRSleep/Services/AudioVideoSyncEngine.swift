@@ -13,6 +13,9 @@ final class AudioVideoSyncEngine: ObservableObject {
     @Published private(set) var isPlaying: Bool = false
     @Published private(set) var isLoadingMedia: Bool = false
     @Published private(set) var isSwitchingAudioFormat: Bool = false
+    @Published private(set) var remoteLoadingStatus: String?
+    @Published private(set) var remoteLoadingProgress: Double?
+    @Published var lastPlaybackError: String?
 
     @Published var currentTime: TimeInterval = 0
     @Published private(set) var duration: TimeInterval = 0
@@ -82,6 +85,7 @@ final class AudioVideoSyncEngine: ObservableObject {
     }
 
     var libraryWorksProvider: (() -> [WorkItem])?
+    var trackDurationObserver: ((_ trackID: String, _ workID: String, _ duration: TimeInterval) -> Void)?
 
     // MARK: - Private Internals
     private var syncTimerCancellable: AnyCancellable?
@@ -90,12 +94,14 @@ final class AudioVideoSyncEngine: ObservableObject {
     private var recentRandomWorkIDs: [String] = []
 
     private var loadGeneration: Int = 0
+    private var activeLoadTask: Task<Void, Never>?
     /// The video variant ID currently muxed inside `player.currentItem` (allows 0ms instant Video <-> Cover toggle!)
     private var muxedVideoVariantID: String?
     /// Exact constant offset (`videoTime - audioTime`) currently baked into the active `AVMutableComposition`
     @Published private(set) var currentVideoOffsetSeconds: TimeInterval = 0
     /// Tracks whether the currently loaded FLAC item is already backed by a sample-exact ALAC cache file
     private var isCurrentItemUsingAlacCache: Bool = false
+    /// Resolved local file URL for the currently playing audio track (always `file://`, even for remote tracks!)
     private var currentRawAudioURL: URL?
 
     private var cachedArtworkImage: UIImage?
@@ -158,6 +164,18 @@ final class AudioVideoSyncEngine: ObservableObject {
             if !recentRandomWorkIDs.contains(work.id) {
                 recentRandomWorkIDs.append(work.id)
             }
+            if let coverURL = work.coverImageURL, coverURL.isRemoteASMRURL {
+                let targetWorkID = work.id
+                Task { [weak self] in
+                    let fetchedPalette = await ArtworkColorCache.shared.paletteAsync(for: coverURL)
+                    guard let self, self.currentWork?.id == targetWorkID else { return }
+                    self.ambientPalette = fetchedPalette
+                    self.ambientColor = fetchedPalette.top
+                    self.cachedArtworkPath = nil
+                    self.cachedArtworkImage = nil
+                    self.updateNowPlayingMetadata()
+                }
+            }
         }
 
         let track = work.tracks[safeIndex]
@@ -214,7 +232,14 @@ final class AudioVideoSyncEngine: ObservableObject {
     func stopIfPlaying(workID: String) {
         guard currentWork?.id == workID else { return }
         loadGeneration += 1
-        Task { await LosslessAlacCache.shared.cancelActiveConversion() }
+        activeLoadTask?.cancel()
+        activeLoadTask = nil
+        remoteLoadingStatus = nil
+        remoteLoadingProgress = nil
+        Task {
+            await LosslessAlacCache.shared.cancelActiveConversion()
+            await RemoteMediaCache.shared.cancelPrefetch()
+        }
         pause()
         clearSleepTimer()
         player.replaceCurrentItem(with: nil)
@@ -467,8 +492,22 @@ final class AudioVideoSyncEngine: ObservableObject {
     private func loadSubtitleContent(_ item: SubtitleItem) {
         let targetID = item.id
         Task { [weak self] in
+            let localSubURL: URL
+            if item.url.isRemoteASMRURL {
+                do {
+                    localSubURL = try await RemoteMediaCache.shared.resolveMediaFileURL(for: item.url)
+                } catch {
+                    guard let self, self.selectedSubtitle?.id == targetID else { return }
+                    self.subtitleCues = []
+                    self.plainScriptText = "無法從屋企伺服器載入字幕：\(error.localizedDescription)"
+                    return
+                }
+            } else {
+                localSubURL = item.url
+            }
+
             let parsed = await Task.detached(priority: .userInitiated) {
-                SubtitleParser.load(from: item)
+                SubtitleParser.load(fromURL: localSubURL)
             }.value
             guard let self, self.selectedSubtitle?.id == targetID else { return }
             switch parsed {
@@ -553,13 +592,18 @@ final class AudioVideoSyncEngine: ObservableObject {
         isFormatSwitch: Bool,
         previousAudioURLForFormatSwitch: URL? = nil
     ) {
-        guard let track = currentTrack else { return }
+        guard let work = currentWork, let track = currentTrack else { return }
         guard let resolved = track.resolvedAudio(preferred: preferredAudioSource) else { return }
 
         activeAudioSource = resolved.source
-        currentRawAudioURL = resolved.url
         loadGeneration += 1
         let generation = loadGeneration
+
+        // Immediately cancel any previous in-flight FTP/WebDAV download so track skipping responds in <50ms!
+        activeLoadTask?.cancel()
+        activeLoadTask = nil
+        remoteLoadingStatus = nil
+        remoteLoadingProgress = nil
 
         // On track change, clear old player item immediately so previous track's video frame never freezes behind new title!
         if isTrackChange {
@@ -567,6 +611,7 @@ final class AudioVideoSyncEngine: ObservableObject {
             player.replaceCurrentItem(with: nil)
             muxedVideoVariantID = nil
             currentVideoOffsetSeconds = 0
+            currentRawAudioURL = nil
             currentTime = 0
             duration = track.duration
         }
@@ -577,54 +622,137 @@ final class AudioVideoSyncEngine: ObservableObject {
             isLoadingMedia = true
         }
 
-        let rawAudioURL = resolved.url
+        let sourceAudioURL = resolved.url
+        let sourceKindBadge = resolved.source.shortBadge
         let activeVideo = isVideoModeEnabled ? selectedVideoVariant : nil
+        let protectedRemoteURLs: [URL] = [sourceAudioURL] + (activeVideo.map { [$0.url] } ?? [])
 
-        Task { [weak self] in
+        activeLoadTask = Task { [weak self] in
             guard let self else { return }
 
-            // 1. Instant non-blocking ALAC lookup: if already cached use immediately; else start on rawAudioURL now!
-            let cachedAlac = await LosslessAlacCache.shared.cachedURLIfReady(for: rawAudioURL)
-            guard self.loadGeneration == generation else { return }
+            // 0. Resolve remote FTP / WebDAV URLs into our bounded rolling local cache (0ms if already cached!)
+            let localAudioURL: URL
+            if sourceAudioURL.isRemoteASMRURL {
+                if let cached = RemoteMediaCache.cachedMediaFileURLSync(for: sourceAudioURL) {
+                    localAudioURL = cached
+                } else {
+                    self.remoteLoadingStatus = "連接屋企伺服器載入 \(sourceKindBadge)…"
+                    self.remoteLoadingProgress = 0
+                    do {
+                        localAudioURL = try await RemoteMediaCache.shared.resolveMediaFileURL(
+                            for: sourceAudioURL,
+                            protectedURLs: protectedRemoteURLs,
+                            onProgress: { prog in
+                                Task { @MainActor [weak self] in
+                                    guard let self, self.loadGeneration == generation else { return }
+                                    self.remoteLoadingProgress = prog.fraction
+                                    self.remoteLoadingStatus = prog.formattedStatus(prefix: "載入 \(sourceKindBadge)")
+                                }
+                            }
+                        )
+                    } catch {
+                        guard self.loadGeneration == generation else { return }
+                        self.isLoadingMedia = false
+                        self.isSwitchingAudioFormat = false
+                        self.remoteLoadingStatus = nil
+                        self.remoteLoadingProgress = nil
+                        if case RemoteClientError.cancelled = error { return }
+                        if error is CancellationError { return }
+                        self.lastPlaybackError = "無法載入遠端音軌：\(error.localizedDescription)"
+                        return
+                    }
+                }
+            } else {
+                localAudioURL = sourceAudioURL
+            }
+            guard self.loadGeneration == generation, !Task.isCancelled else { return }
 
-            let playableAudioURL = cachedAlac ?? rawAudioURL
+            var localVideoURL: URL? = nil
+            if let videoURL = activeVideo?.url {
+                if videoURL.isRemoteASMRURL {
+                    if let cached = RemoteMediaCache.cachedMediaFileURLSync(for: videoURL) {
+                        localVideoURL = cached
+                    } else {
+                        self.remoteLoadingStatus = "載入字幕影片中…"
+                        self.remoteLoadingProgress = 0
+                        do {
+                            localVideoURL = try await RemoteMediaCache.shared.resolveMediaFileURL(
+                                for: videoURL,
+                                protectedURLs: protectedRemoteURLs,
+                                onProgress: { prog in
+                                    Task { @MainActor [weak self] in
+                                        guard let self, self.loadGeneration == generation else { return }
+                                        self.remoteLoadingProgress = prog.fraction
+                                        self.remoteLoadingStatus = prog.formattedStatus(prefix: "載入字幕影片")
+                                    }
+                                }
+                            )
+                        } catch {
+                            guard self.loadGeneration == generation else { return }
+                            if case RemoteClientError.cancelled = error { return }
+                            if error is CancellationError { return }
+                            // Video failed: gracefully continue audio-only and report error
+                            self.isVideoModeEnabled = false
+                            self.lastPlaybackError = "無法載入字幕影片（已切回純音訊）：\(error.localizedDescription)"
+                            localVideoURL = nil
+                        }
+                    }
+                } else {
+                    localVideoURL = videoURL
+                }
+            }
+            guard self.loadGeneration == generation, !Task.isCancelled else { return }
+
+            self.remoteLoadingStatus = nil
+            self.remoteLoadingProgress = nil
+            self.currentRawAudioURL = localAudioURL
+
+            // 1. Instant non-blocking ALAC lookup: if already cached use immediately; else start on localAudioURL now!
+            let cachedAlac = await LosslessAlacCache.shared.cachedURLIfReady(for: localAudioURL)
+            guard self.loadGeneration == generation, !Task.isCancelled else { return }
+
+            let playableAudioURL = cachedAlac ?? localAudioURL
             let usingAlac = (cachedAlac != nil)
 
-            if !usingAlac && rawAudioURL.pathExtension.lowercased() == "flac" {
-                await LosslessAlacCache.shared.prepareSingleTrackInBackground(for: rawAudioURL)
+            if !usingAlac && localAudioURL.pathExtension.lowercased() == "flac" {
+                await LosslessAlacCache.shared.prepareSingleTrackInBackground(for: localAudioURL)
             } else {
                 await LosslessAlacCache.shared.cancelActiveConversion()
             }
 
             // 2. Measure exact constant start-time difference `delta = videoTime - audioTime` using 0..105s sequential prefix!
-            //    Handles MP4 intro title cards (+9.55s on track01, +6.57s on track05) AND SEcut leading-SE trims (+16.03s)!
             var videoDelta: TimeInterval = 0
-            if let videoURL = activeVideo?.url {
+            if let videoURL = localVideoURL {
                 videoDelta = await PrefixOffsetAligner.shared.computeOffset(
-                    baseURL: rawAudioURL,
+                    baseURL: localAudioURL,
                     targetURL: videoURL
                 )
-                guard self.loadGeneration == generation else { return }
+                guard self.loadGeneration == generation, !Task.isCancelled else { return }
             }
 
             // If switching between formats (e.g. MP3 <-> SEcut which differ by -6.45s or -8.35s!),
             // compute the exact syllable-level timestamp shift between oldAudio and newAudio!
             var formatShift: TimeInterval = 0
             if isFormatSwitch, let oldURL = previousAudioURLForFormatSwitch {
-                formatShift = await PrefixOffsetAligner.shared.computeOffset(
-                    baseURL: oldURL,
-                    targetURL: rawAudioURL
-                )
-                guard self.loadGeneration == generation else { return }
+                let resolvedOldURL: URL? = oldURL.isRemoteASMRURL
+                    ? RemoteMediaCache.cachedMediaFileURLSync(for: oldURL)
+                    : oldURL
+                if let resolvedOldURL {
+                    formatShift = await PrefixOffsetAligner.shared.computeOffset(
+                        baseURL: resolvedOldURL,
+                        targetURL: localAudioURL
+                    )
+                    guard self.loadGeneration == generation, !Task.isCancelled else { return }
+                }
             }
 
             // 3. Build single-clock AVMutableComposition with the exact measured videoDelta baked right into the timeline!
             let built = await Self.buildSingleClockItem(
                 audioURL: playableAudioURL,
-                videoURL: activeVideo?.url,
+                videoURL: localVideoURL,
                 videoOffsetSeconds: videoDelta
             )
-            guard self.loadGeneration == generation else { return }
+            guard self.loadGeneration == generation, !Task.isCancelled else { return }
 
             self.isLoadingMedia = false
             self.isSwitchingAudioFormat = false
@@ -640,6 +768,10 @@ final class AudioVideoSyncEngine: ObservableObject {
             }
             let effectiveDur = built.duration > 0 ? built.duration : track.duration
             let effectiveStart = min(max(0, baseStart + formatShift), max(effectiveDur - 0.1, 0))
+
+            if built.duration > 0.5 && track.duration <= 0.5 {
+                self.trackDurationObserver?(track.id, work.id, built.duration)
+            }
 
             if let endObs = self.itemEndObserver {
                 NotificationCenter.default.removeObserver(endObs)
@@ -671,11 +803,36 @@ final class AudioVideoSyncEngine: ObservableObject {
                     Task { @MainActor in
                         guard let self, self.loadGeneration == generation else { return }
                         self.finishItemActivation(shouldPlay: shouldPlay)
+                        self.scheduleNextTrackPrefetchIfRemote(protectedURLs: protectedRemoteURLs)
                     }
                 }
             } else {
                 self.finishItemActivation(shouldPlay: shouldPlay)
+                self.scheduleNextTrackPrefetchIfRemote(protectedURLs: protectedRemoteURLs)
             }
+        }
+    }
+
+    private func scheduleNextTrackPrefetchIfRemote(protectedURLs: [URL]) {
+        guard let work = currentWork, work.isRemote else { return }
+        let nextIndex = currentTrackIndex + 1
+        guard nextIndex < work.tracks.count else { return }
+        let nextTrack = work.tracks[nextIndex]
+
+        var urlsToPrefetch: [URL] = []
+        if let resolvedNext = nextTrack.resolvedAudio(preferred: preferredAudioSource) {
+            urlsToPrefetch.append(resolvedNext.url)
+        }
+        if isVideoModeEnabled, let nextVideo = resolveDefaultVideoVariant(for: nextTrack) {
+            urlsToPrefetch.append(nextVideo.url)
+        }
+        guard !urlsToPrefetch.isEmpty else { return }
+
+        Task {
+            await RemoteMediaCache.shared.prefetchNextTrackInBackground(
+                urls: urlsToPrefetch,
+                protecting: protectedURLs
+            )
         }
     }
 
@@ -997,13 +1154,18 @@ final class AudioVideoSyncEngine: ObservableObject {
         ]
 
         if let coverURL = work.coverImageURL {
-            if cachedArtworkPath != coverURL.path {
-                cachedArtworkPath = coverURL.path
-                cachedArtworkImage = UIImage(contentsOfFile: coverURL.path)
-            }
-            if let img = cachedArtworkImage {
-                let artwork = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
-                info[MPMediaItemPropertyArtwork] = artwork
+            let resolvedCoverPath: String? = coverURL.isRemoteASMRURL
+                ? RemoteMediaCache.cachedCoverFileURLSync(for: coverURL)?.path
+                : coverURL.path
+            if let path = resolvedCoverPath {
+                if cachedArtworkPath != path {
+                    cachedArtworkPath = path
+                    cachedArtworkImage = UIImage(contentsOfFile: path)
+                }
+                if let img = cachedArtworkImage {
+                    let artwork = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
+                    info[MPMediaItemPropertyArtwork] = artwork
+                }
             }
         }
 

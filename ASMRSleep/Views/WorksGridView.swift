@@ -5,9 +5,11 @@ import SwiftUI
 struct WorksGridView: View {
     @EnvironmentObject private var library: LibraryStore
     @EnvironmentObject private var engine: AudioVideoSyncEngine
+    @ObservedObject private var cacheObserver = RemoteCacheObserver.shared
 
     let onSelectWork: (WorkItem) -> Void
     let onAddFolderTap: () -> Void
+    var onAddServerTap: (() -> Void)? = nil
 
     @State private var workPendingDeletion: WorkItem?
 
@@ -59,7 +61,8 @@ struct WorksGridView: View {
                         ForEach(works) { work in
                             WorkCardView(
                                 work: work,
-                                isCurrentlyPlaying: engine.currentWork?.id == work.id
+                                isCurrentlyPlaying: engine.currentWork?.id == work.id,
+                                isPinnedOffline: cacheObserver.isWorkPinnedOffline(work.id)
                             )
                             .contentShape(Rectangle())
                             .onTapGesture {
@@ -96,15 +99,17 @@ struct WorksGridView: View {
                 titleVisibility: .visible
             ) {
                 if let target = workPendingDeletion {
-                    Button("僅從 App 移除（保留檔案）", role: .destructive) {
+                    Button(target.isRemote ? "從 App 列表隱藏（保留伺服器檔案）" : "僅從 App 移除（保留檔案）", role: .destructive) {
                         engine.stopIfPlaying(workID: target.id)
                         library.removeWorkFromLibrary(target)
                         workPendingDeletion = nil
                     }
-                    Button("永久刪除整個作品資料夾", role: .destructive) {
-                        engine.stopIfPlaying(workID: target.id)
-                        library.deleteWorkPermanently(target)
-                        workPendingDeletion = nil
+                    if !target.isRemote {
+                        Button("永久刪除整個作品資料夾", role: .destructive) {
+                            engine.stopIfPlaying(workID: target.id)
+                            library.deleteWorkPermanently(target)
+                            workPendingDeletion = nil
+                        }
                     }
                 }
                 Button("取消", role: .cancel) {
@@ -134,15 +139,30 @@ struct WorksGridView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 32)
 
-                Button {
-                    onAddFolderTap()
-                } label: {
-                    Label("新增資料夾", systemImage: "folder.badge.plus")
-                        .font(.subheadline.weight(.semibold))
-                        .padding(.horizontal, 22)
-                        .padding(.vertical, 12)
-                        .background(Capsule().fill(Color.accentColor))
-                        .foregroundStyle(.white)
+                VStack(spacing: 10) {
+                    if let onAddServerTap {
+                        Button {
+                            onAddServerTap()
+                        } label: {
+                            Label("連接屋企伺服器 (FTP / WebDAV)", systemImage: "externaldrive.connected.to.line.below")
+                                .font(.subheadline.weight(.semibold))
+                                .padding(.horizontal, 22)
+                                .padding(.vertical, 12)
+                                .background(Capsule().fill(Color.accentColor))
+                                .foregroundStyle(.white)
+                        }
+                    }
+
+                    Button {
+                        onAddFolderTap()
+                    } label: {
+                        Label("新增本機資料夾", systemImage: "folder.badge.plus")
+                            .font(.subheadline.weight(.semibold))
+                            .padding(.horizontal, 22)
+                            .padding(.vertical, 11)
+                            .background(Capsule().fill(Color.white.opacity(0.12)))
+                            .foregroundStyle(.white)
+                    }
                 }
                 .padding(.top, 6)
             } else {
@@ -160,6 +180,7 @@ struct WorksGridView: View {
 struct WorkCardView: View {
     let work: WorkItem
     let isCurrentlyPlaying: Bool
+    var isPinnedOffline: Bool = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -171,6 +192,21 @@ struct WorkCardView: View {
                     maxPixelSize: 600
                 )
                 .shadow(color: .black.opacity(0.22), radius: 6, x: 0, y: 3)
+
+                if work.isRemote {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Image(systemName: isPinnedOffline ? "arrow.down.circle.fill" : "wifi")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(isPinnedOffline ? Color(red: 0.30, green: 0.85, blue: 0.55) : Color.white.opacity(0.88))
+                                .padding(5)
+                                .background(.black.opacity(0.55), in: Circle())
+                        }
+                        Spacer()
+                    }
+                    .padding(6)
+                }
 
                 if isCurrentlyPlaying {
                     Image(systemName: "waveform")

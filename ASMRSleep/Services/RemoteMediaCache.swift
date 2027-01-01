@@ -1,0 +1,706 @@
+import Foundation
+import CryptoKit
+import Combine
+
+struct RemoteDownloadProgress: Sendable {
+    let bytesDownloaded: Int64
+    let totalBytes: Int64?
+    let bytesPerSecond: Double
+
+    var fraction: Double? {
+        guard let totalBytes, totalBytes > 0 else { return nil }
+        return min(max(Double(bytesDownloaded) / Double(totalBytes), 0), 1)
+    }
+
+    func formattedStatus(prefix: String) -> String {
+        let speedMB = bytesPerSecond / (1024.0 * 1024.0)
+        let speedText = speedMB >= 0.1 ? String(format: " · %.1f MB/s", speedMB) : ""
+        if let frac = fraction {
+            let pct = Int((frac * 100.0).rounded())
+            return "\(prefix) \(pct)%\(speedText)"
+        } else {
+            let mb = Double(bytesDownloaded) / (1024.0 * 1024.0)
+            return String(format: "%@ %.1f MB%@", prefix, mb, speedText)
+        }
+    }
+}
+
+/// Observable MainActor facade for UI views (cache usage meter, offline-pinned works, active work offline download progress).
+@MainActor
+final class RemoteCacheObserver: ObservableObject {
+    static let shared = RemoteCacheObserver()
+
+    @Published private(set) var mediaCacheBytes: Int64 = 0
+    @Published private(set) var coverCacheBytes: Int64 = 0
+    @Published private(set) var alacCacheBytes: Int64 = 0
+    @Published var maxCacheGB: Int = 3 {
+        didSet {
+            UserDefaults.standard.set(maxCacheGB, forKey: Self.maxCacheGBKey)
+            Task {
+                await RemoteMediaCache.shared.updateMaxCacheBytes(Int64(maxCacheGB) * 1_000_000_000)
+                await refreshStats()
+            }
+        }
+    }
+
+    @Published private(set) var pinnedWorkIDs: Set<String> = []
+    @Published private(set) var downloadingWorkID: String?
+    @Published private(set) var downloadingWorkProgress: Double = 0
+    @Published private(set) var downloadingWorkStatus: String?
+
+    private static let maxCacheGBKey = "asmrsleep.remoteMaxCacheGB.v1"
+    private var offlineWorkTask: Task<Void, Never>?
+
+    private init() {
+        let saved = UserDefaults.standard.integer(forKey: Self.maxCacheGBKey)
+        if saved > 0 {
+            self.maxCacheGB = saved
+        }
+        Task {
+            await RemoteMediaCache.shared.updateMaxCacheBytes(Int64(self.maxCacheGB) * 1_000_000_000)
+            await refreshStats()
+        }
+    }
+
+    var totalCacheBytes: Int64 {
+        mediaCacheBytes + coverCacheBytes + alacCacheBytes
+    }
+
+    func refreshStats() async {
+        let media = await RemoteMediaCache.shared.currentMediaCacheBytes()
+        let covers = await RemoteMediaCache.shared.currentCoverCacheBytes()
+        let pinned = await RemoteMediaCache.shared.currentPinnedWorkIDs()
+        let alac = await LosslessAlacCache.shared.currentCacheBytes()
+        mediaCacheBytes = media
+        coverCacheBytes = covers
+        alacCacheBytes = alac
+        pinnedWorkIDs = pinned
+    }
+
+    func isWorkPinnedOffline(_ workID: String) -> Bool {
+        pinnedWorkIDs.contains(workID)
+    }
+
+    func clearAllMediaAndAlacCache() async {
+        cancelOfflineWorkDownload()
+        await RemoteMediaCache.shared.clearAllMediaCache()
+        await LosslessAlacCache.shared.clearAll()
+        await refreshStats()
+    }
+
+    func removeOfflinePin(for workID: String) async {
+        await RemoteMediaCache.shared.unpinAndRemoveWork(workID: workID)
+        await refreshStats()
+    }
+
+    func cancelOfflineWorkDownload() {
+        offlineWorkTask?.cancel()
+        offlineWorkTask = nil
+        downloadingWorkID = nil
+        downloadingWorkProgress = 0
+        downloadingWorkStatus = nil
+    }
+
+    /// Downloads an entire remote work's tracks (+ subtitles, optionally subtitle videos) for offline playback
+    /// and pins its cached files so automatic rolling eviction never deletes them.
+    func startOfflineDownload(
+        for work: WorkItem,
+        preferredAudio: AudioSourceType,
+        includeVideos: Bool
+    ) {
+        cancelOfflineWorkDownload()
+        downloadingWorkID = work.id
+        downloadingWorkProgress = 0
+        downloadingWorkStatus = "準備下載離線快取…"
+
+        var urlsToFetch: [URL] = []
+        var seen = Set<String>()
+
+        func appendIfRemote(_ url: URL) {
+            guard url.isRemoteASMRURL, !seen.contains(url.absoluteString) else { return }
+            seen.insert(url.absoluteString)
+            urlsToFetch.append(url)
+        }
+
+        if let cover = work.coverImageURL {
+            appendIfRemote(cover)
+        }
+        for track in work.tracks {
+            if let resolved = track.resolvedAudio(preferred: preferredAudio) {
+                appendIfRemote(resolved.url)
+            }
+            for sub in track.subtitles {
+                appendIfRemote(sub.url)
+            }
+            if includeVideos {
+                for vid in track.videoVariants {
+                    appendIfRemote(vid.url)
+                }
+            }
+        }
+        for sub in work.allSubtitles {
+            appendIfRemote(sub.url)
+        }
+
+        let totalCount = max(urlsToFetch.count, 1)
+        let workID = work.id
+
+        offlineWorkTask = Task { [weak self] in
+            var cachedFileNames = Set<String>()
+            var completed = 0
+
+            for url in urlsToFetch {
+                if Task.isCancelled { break }
+                let ext = url.pathExtension.lowercased()
+                let isImage = FilenameParser.imageExtensions.contains(ext)
+
+                if isImage {
+                    _ = await RemoteMediaCache.shared.resolveCoverFileURL(for: url)
+                } else {
+                    do {
+                        let baseIndex = completed
+                        let localURL = try await RemoteMediaCache.shared.resolveMediaFileURL(
+                            for: url,
+                            protectedURLs: [],
+                            onProgress: { prog in
+                                let fileFrac = prog.fraction ?? 0
+                                let overall = (Double(baseIndex) + fileFrac) / Double(totalCount)
+                                Task { @MainActor in
+                                    guard let self, self.downloadingWorkID == workID else { return }
+                                    self.downloadingWorkProgress = overall
+                                    self.downloadingWorkStatus = "快取離線中 (\(baseIndex + 1)/\(totalCount)) · \(Int(overall * 100))%"
+                                }
+                            }
+                        )
+                        cachedFileNames.insert(localURL.lastPathComponent)
+                    } catch {
+                        if Task.isCancelled { break }
+                        await MainActor.run {
+                            self?.downloadingWorkStatus = "下載中斷：\(error.localizedDescription)"
+                        }
+                        try? await Task.sleep(nanoseconds: 1_500_000_000)
+                        break
+                    }
+                }
+                completed += 1
+                await MainActor.run {
+                    guard let self, self.downloadingWorkID == workID else { return }
+                    self.downloadingWorkProgress = Double(completed) / Double(totalCount)
+                }
+            }
+
+            if !Task.isCancelled && completed == urlsToFetch.count {
+                await RemoteMediaCache.shared.markWorkPinned(workID: workID, fileNames: cachedFileNames)
+            }
+
+            await MainActor.run {
+                guard let self, self.downloadingWorkID == workID else { return }
+                self.downloadingWorkID = nil
+                self.downloadingWorkProgress = 0
+                self.downloadingWorkStatus = nil
+                self.offlineWorkTask = nil
+            }
+            await self?.refreshStats()
+        }
+    }
+
+    static func formatBytes(_ bytes: Int64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.allowedUnits = [.useMB, .useGB]
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: max(0, bytes))
+    }
+}
+
+/// Thread-safe actor managing:
+/// 1. Fast local Cover thumbnail cache (`Caches/RemoteCoverCache/`, max 2 concurrent FTP logins so ASUS routers never hit connection limits)
+/// 2. Bounded rolling LRU Media cache (`Caches/RemoteMediaCache/`, default 3 GB cap, never fills iPhone storage!)
+/// 3. Deduplicated in-flight downloads, instant foreground cancellation, and gentle single-track background prefetch.
+actor RemoteMediaCache {
+    static let shared = RemoteMediaCache()
+
+    private static let pinnedMapKey = "asmrsleep.remotePinnedFiles.v1"
+
+    private var serversByID: [UUID: RemoteServerConfig] = [:]
+    private var maxCacheBytes: Int64 = 3_000_000_000
+    private var pinnedWorkFiles: [String: Set<String>] = [:]
+
+    // Active deduplicated download tasks
+    private var activeMediaTasks: [String: Task<URL, Error>] = [:]
+    private var activeCoverTasks: [String: Task<URL?, Never>] = [:]
+    private var activePrefetchTask: Task<Void, Never>?
+
+    // Concurrency gate for cover thumbnails (max 2 simultaneous FTP/WebDAV connections)
+    private var activeCoverDownloads: Int = 0
+    private var coverWaiters: [CheckedContinuation<Void, Never>] = []
+    private let maxConcurrentCovers = 2
+
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: Self.pinnedMapKey),
+           let decoded = try? JSONDecoder().decode([String: [String]].self, from: data) {
+            var map: [String: Set<String>] = [:]
+            for (k, v) in decoded {
+                map[k] = Set(v)
+            }
+            self.pinnedWorkFiles = map
+        }
+    }
+
+    // MARK: - Directories & Deterministic Cache Keys
+
+    nonisolated static var coverCacheDirectory: URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let dir = caches.appendingPathComponent("RemoteCoverCache", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    nonisolated static var mediaCacheDirectory: URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        let dir = caches.appendingPathComponent("RemoteMediaCache", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    nonisolated static func hashedFileName(for remoteURL: URL) -> String {
+        let digest = SHA256.hash(data: Data(remoteURL.absoluteString.utf8))
+        let hex = digest.prefix(16).map { String(format: "%02x", $0) }.joined()
+        let ext = remoteURL.pathExtension.lowercased()
+        return ext.isEmpty ? hex : "\(hex).\(ext)"
+    }
+
+    nonisolated static func cachedCoverFileURLSync(for remoteURL: URL) -> URL? {
+        guard remoteURL.isRemoteASMRURL else { return remoteURL }
+        let fileURL = coverCacheDirectory.appendingPathComponent(hashedFileName(for: remoteURL))
+        return FileManager.default.fileExists(atPath: fileURL.path) ? fileURL : nil
+    }
+
+    nonisolated static func cachedMediaFileURLSync(for remoteURL: URL) -> URL? {
+        guard remoteURL.isRemoteASMRURL else { return remoteURL }
+        let fileURL = mediaCacheDirectory.appendingPathComponent(hashedFileName(for: remoteURL))
+        return FileManager.default.fileExists(atPath: fileURL.path) ? fileURL : nil
+    }
+
+    // MARK: - Server Registry & Config
+
+    func updateServers(_ servers: [RemoteServerConfig]) {
+        serversByID = Dictionary(uniqueKeysWithValues: servers.map { ($0.id, $0) })
+    }
+
+    func updateMaxCacheBytes(_ bytes: Int64) {
+        maxCacheBytes = max(500_000_000, bytes)
+        evictMediaCacheIfNeeded(protecting: [])
+    }
+
+    func currentPinnedWorkIDs() -> Set<String> {
+        // Verify pinned works still have at least one cached file on disk
+        let dir = Self.mediaCacheDirectory
+        let fm = FileManager.default
+        var valid = Set<String>()
+        for (workID, files) in pinnedWorkFiles {
+            if files.contains(where: { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }) {
+                valid.insert(workID)
+            }
+        }
+        return valid
+    }
+
+    func markWorkPinned(workID: String, fileNames: Set<String>) {
+        guard !fileNames.isEmpty else { return }
+        pinnedWorkFiles[workID] = fileNames
+        savePinnedMap()
+    }
+
+    func unpinAndRemoveWork(workID: String) {
+        if let files = pinnedWorkFiles.removeValue(forKey: workID) {
+            savePinnedMap()
+            let dir = Self.mediaCacheDirectory
+            let fm = FileManager.default
+            for f in files {
+                try? fm.removeItem(at: dir.appendingPathComponent(f))
+            }
+        }
+    }
+
+    // MARK: - Cover Thumbnail Resolution (Throttled to Max 2 Concurrent Connections)
+
+    func resolveCoverFileURL(for remoteURL: URL) async -> URL? {
+        guard remoteURL.isRemoteASMRURL else { return remoteURL }
+
+        let destination = Self.coverCacheDirectory.appendingPathComponent(Self.hashedFileName(for: remoteURL))
+        if FileManager.default.fileExists(atPath: destination.path) {
+            return destination
+        }
+
+        let key = remoteURL.absoluteString
+        if let existing = activeCoverTasks[key] {
+            return await existing.value
+        }
+
+        guard let serverID = remoteURL.remoteASMRServerID,
+              let remotePath = remoteURL.remoteASMRPath,
+              let server = serversByID[serverID] else {
+            return nil
+        }
+
+        let password = RemotePasswordStore.loadPassword(for: serverID)
+
+        let task = Task<URL?, Never> { [weak self] in
+            guard let self else { return nil }
+            await self.acquireCoverSlot()
+            defer {
+                Task { await self.releaseCoverSlot() }
+            }
+
+            if FileManager.default.fileExists(atPath: destination.path) {
+                return destination
+            }
+
+            do {
+                try await Self.performRawDownload(
+                    server: server,
+                    password: password,
+                    remotePath: remotePath,
+                    destination: destination,
+                    onProgress: { _, _ in }
+                )
+                return FileManager.default.fileExists(atPath: destination.path) ? destination : nil
+            } catch {
+                return nil
+            }
+        }
+
+        activeCoverTasks[key] = task
+        let result = await task.value
+        activeCoverTasks.removeValue(forKey: key)
+        if result != nil {
+            evictCoverCacheIfNeeded(maxBytes: 180_000_000)
+        }
+        return result
+    }
+
+    private func acquireCoverSlot() async {
+        if activeCoverDownloads < maxConcurrentCovers {
+            activeCoverDownloads += 1
+            return
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            coverWaiters.append(cont)
+        }
+    }
+
+    private func releaseCoverSlot() {
+        if !coverWaiters.isEmpty {
+            let next = coverWaiters.removeFirst()
+            next.resume()
+        } else {
+            activeCoverDownloads = max(0, activeCoverDownloads - 1)
+        }
+    }
+
+    // MARK: - Media File Resolution (Rolling LRU Cache + Live Progress + Instant Cancel)
+
+    func resolveMediaFileURL(
+        for remoteURL: URL,
+        protectedURLs: [URL] = [],
+        onProgress: (@Sendable (RemoteDownloadProgress) -> Void)? = nil
+    ) async throws -> URL {
+        guard remoteURL.isRemoteASMRURL else { return remoteURL }
+
+        let destination = Self.mediaCacheDirectory.appendingPathComponent(Self.hashedFileName(for: remoteURL))
+        if FileManager.default.fileExists(atPath: destination.path) {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
+            return destination
+        }
+
+        // Pause background prefetch so active foreground track gets 100% of router Wi-Fi bandwidth!
+        activePrefetchTask?.cancel()
+        activePrefetchTask = nil
+
+        guard let serverID = remoteURL.remoteASMRServerID,
+              let remotePath = remoteURL.remoteASMRPath,
+              let server = serversByID[serverID] else {
+            throw RemoteClientError.invalidConfiguration("找不到對應的遠端伺服器設定")
+        }
+
+        let password = RemotePasswordStore.loadPassword(for: serverID)
+        let key = remoteURL.absoluteString
+
+        // Reuse existing in-flight task if already downloading the exact same URL
+        if let existingTask = activeMediaTasks[key] {
+            let result = try await existingTask.value
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: result.path)
+            return result
+        }
+
+        let startTime = CFAbsoluteTimeGetCurrent()
+        let downloadTask = Task<URL, Error> {
+            try await Self.performRawDownload(
+                server: server,
+                password: password,
+                remotePath: remotePath,
+                destination: destination,
+                onProgress: { bytes, total in
+                    let elapsed = max(0.05, CFAbsoluteTimeGetCurrent() - startTime)
+                    let speed = Double(bytes) / elapsed
+                    onProgress?(RemoteDownloadProgress(bytesDownloaded: bytes, totalBytes: total, bytesPerSecond: speed))
+                }
+            )
+            return destination
+        }
+
+        activeMediaTasks[key] = downloadTask
+
+        do {
+            let localURL = try await withTaskCancellationHandler {
+                try await downloadTask.value
+            } onCancel: {
+                downloadTask.cancel()
+            }
+            activeMediaTasks.removeValue(forKey: key)
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: localURL.path)
+
+            var protectedNames = Set<String>([localURL.lastPathComponent])
+            for p in protectedURLs {
+                if p.isRemoteASMRURL {
+                    protectedNames.insert(Self.hashedFileName(for: p))
+                } else {
+                    protectedNames.insert(p.lastPathComponent)
+                }
+            }
+            evictMediaCacheIfNeeded(protecting: protectedNames)
+            Task { @MainActor in
+                await RemoteCacheObserver.shared.refreshStats()
+            }
+            return localURL
+        } catch {
+            activeMediaTasks.removeValue(forKey: key)
+            throw error
+        }
+    }
+
+    /// Gently prefetches the next track in the background so track transitions during sleep have zero delay!
+    func prefetchNextTrackInBackground(urls: [URL], protecting currentProtectedURLs: [URL]) {
+        activePrefetchTask?.cancel()
+        let remoteOnly = urls.filter { url in
+            url.isRemoteASMRURL && Self.cachedMediaFileURLSync(for: url) == nil
+        }
+        guard !remoteOnly.isEmpty else { return }
+
+        var protectedNames = Set<String>()
+        for p in currentProtectedURLs {
+            protectedNames.insert(p.isRemoteASMRURL ? Self.hashedFileName(for: p) : p.lastPathComponent)
+        }
+
+        activePrefetchTask = Task.detached(priority: .utility) { [weak self] in
+            // Wait 2.5 seconds after track start so current playback settles cleanly
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
+            guard !Task.isCancelled, let self else { return }
+
+            for url in remoteOnly {
+                guard !Task.isCancelled else { return }
+                await self.prefetchSingle(url: url, protecting: protectedNames)
+            }
+        }
+    }
+
+    func cancelPrefetch() {
+        activePrefetchTask?.cancel()
+        activePrefetchTask = nil
+    }
+
+    private func prefetchSingle(url: URL, protecting protectedNames: Set<String>) async {
+        guard url.isRemoteASMRURL else { return }
+        let destination = Self.mediaCacheDirectory.appendingPathComponent(Self.hashedFileName(for: url))
+        if FileManager.default.fileExists(atPath: destination.path) { return }
+        guard activeMediaTasks[url.absoluteString] == nil else { return }
+
+        guard let serverID = url.remoteASMRServerID,
+              let remotePath = url.remoteASMRPath,
+              let server = serversByID[serverID] else {
+            return
+        }
+        let password = RemotePasswordStore.loadPassword(for: serverID)
+
+        do {
+            try await Self.performRawDownload(
+                server: server,
+                password: password,
+                remotePath: remotePath,
+                destination: destination,
+                onProgress: { _, _ in }
+            )
+            var keep = protectedNames
+            keep.insert(destination.lastPathComponent)
+            evictMediaCacheIfNeeded(protecting: keep)
+            Task { @MainActor in
+                await RemoteCacheObserver.shared.refreshStats()
+            }
+        } catch {
+            // Best-effort prefetch; silently ignore cancellation or network sleep
+        }
+    }
+
+    // MARK: - Raw Transport Dispatch
+
+    private static func performRawDownload(
+        server: RemoteServerConfig,
+        password: String,
+        remotePath: String,
+        destination: URL,
+        onProgress: @escaping @Sendable (Int64, Int64?) -> Void
+    ) async throws {
+        switch server.protocolType {
+        case .ftp:
+            let session = FTPSession(
+                host: server.host,
+                port: server.port,
+                username: server.username,
+                password: password
+            )
+            defer { session.disconnect() }
+            try await session.connectAndLogin()
+            try await session.downloadFile(remotePath: remotePath, to: destination, onProgress: onProgress)
+
+        case .webdav:
+            let client = WebDAVClient(config: server, password: password)
+            try await client.downloadFile(remotePath: remotePath, to: destination, onProgress: onProgress)
+        }
+    }
+
+    // MARK: - Cache Accounting & Rolling LRU Eviction
+
+    func currentMediaCacheBytes() -> Int64 {
+        directorySize(Self.mediaCacheDirectory)
+    }
+
+    func currentCoverCacheBytes() -> Int64 {
+        directorySize(Self.coverCacheDirectory)
+    }
+
+    func clearAllMediaCache() {
+        cancelPrefetch()
+        for task in activeMediaTasks.values {
+            task.cancel()
+        }
+        activeMediaTasks.removeAll()
+        pinnedWorkFiles.removeAll()
+        savePinnedMap()
+
+        let fm = FileManager.default
+        if let urls = try? fm.contentsOfDirectory(at: Self.mediaCacheDirectory, includingPropertiesForKeys: nil) {
+            for u in urls {
+                try? fm.removeItem(at: u)
+            }
+        }
+    }
+
+    private func directorySize(_ dir: URL) -> Int64 {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for u in urls {
+            if let s = try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                total += Int64(s)
+            }
+        }
+        return total
+    }
+
+    private func evictMediaCacheIfNeeded(protecting activeNames: Set<String>) {
+        let fm = FileManager.default
+        let dir = Self.mediaCacheDirectory
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+
+        // Never auto-evict pinned offline works or actively playing track files
+        var allProtected = activeNames
+        for files in pinnedWorkFiles.values {
+            allProtected.formUnion(files)
+        }
+
+        struct CachedFileEntry {
+            let url: URL
+            let name: String
+            let size: Int64
+            let modDate: Date
+            let isProtected: Bool
+        }
+
+        var entries: [CachedFileEntry] = []
+        var totalBytes: Int64 = 0
+        for u in urls {
+            let name = u.lastPathComponent
+            if name.hasSuffix(".tmp") { continue }
+            let vals = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = Int64(vals?.fileSize ?? 0)
+            let date = vals?.contentModificationDate ?? .distantPast
+            totalBytes += size
+            entries.append(CachedFileEntry(
+                url: u,
+                name: name,
+                size: size,
+                modDate: date,
+                isProtected: allProtected.contains(name)
+            ))
+        }
+
+        guard totalBytes > maxCacheBytes else { return }
+
+        let evictable = entries.filter { !$0.isProtected }.sorted { $0.modDate < $1.modDate }
+        let targetBytes = Int64(Double(maxCacheBytes) * 0.80)
+        for entry in evictable where totalBytes > targetBytes {
+            try? fm.removeItem(at: entry.url)
+            totalBytes -= entry.size
+        }
+    }
+
+    private func evictCoverCacheIfNeeded(maxBytes: Int64) {
+        let fm = FileManager.default
+        let dir = Self.coverCacheDirectory
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        var items: [(URL, Int64, Date)] = []
+        var total: Int64 = 0
+        for u in urls where !u.lastPathComponent.hasSuffix(".tmp") {
+            let vals = try? u.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
+            let size = Int64(vals?.fileSize ?? 0)
+            let date = vals?.contentModificationDate ?? .distantPast
+            total += size
+            items.append((u, size, date))
+        }
+        guard total > maxBytes else { return }
+        let target = Int64(Double(maxBytes) * 0.75)
+        for (url, size, _) in items.sorted(by: { $0.2 < $1.2 }) where total > target {
+            try? fm.removeItem(at: url)
+            total -= size
+        }
+    }
+
+    private func savePinnedMap() {
+        let encodable = pinnedWorkFiles.mapValues { Array($0) }
+        if let data = try? JSONEncoder().encode(encodable) {
+            UserDefaults.standard.set(data, forKey: Self.pinnedMapKey)
+        }
+    }
+}

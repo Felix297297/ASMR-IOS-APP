@@ -81,7 +81,7 @@ struct SubtitleItem: Identifiable, Hashable, Codable {
     let kind: SubtitleKind
 
     init(url: URL, displayLabel: String, sourceLabel: String, kind: SubtitleKind) {
-        self.id = url.standardizedFileURL.path
+        self.id = url.isFileURL ? url.standardizedFileURL.path : url.absoluteString
         self.url = url
         self.fileName = url.lastPathComponent
         self.displayLabel = displayLabel
@@ -106,7 +106,7 @@ struct VideoVariant: Identifiable, Hashable, Codable {
     let duration: TimeInterval
 
     init(url: URL, displayLabel: String, variantKey: String, duration: TimeInterval) {
-        self.id = url.path
+        self.id = url.isFileURL ? url.path : url.absoluteString
         self.url = url
         self.fileName = url.lastPathComponent
         self.displayLabel = displayLabel
@@ -115,7 +115,7 @@ struct VideoVariant: Identifiable, Hashable, Codable {
     }
 }
 
-struct TrackItem: Identifiable, Hashable {
+struct TrackItem: Identifiable, Hashable, Codable {
     let id: String
     let orderIndex: Int          // 1-based display index inside the work
     let parsedNumber: Int?       // Number parsed from filename (e.g., 0 for track00, 1 for track01)
@@ -151,7 +151,7 @@ struct TrackItem: Identifiable, Hashable {
     }
 }
 
-struct WorkItem: Identifiable, Hashable {
+struct WorkItem: Identifiable, Hashable, Codable {
     let id: String
     let title: String
     let circleName: String
@@ -162,6 +162,14 @@ struct WorkItem: Identifiable, Hashable {
     let tracks: [TrackItem]
     let allVideos: [VideoVariant]
     let allSubtitles: [SubtitleItem]
+
+    var isRemote: Bool {
+        folderURL.isRemoteASMRURL
+    }
+
+    var remoteServerID: UUID? {
+        folderURL.remoteASMRServerID
+    }
 
     var availableAudioSources: [AudioSourceType] {
         var set = Set<AudioSourceType>()
@@ -222,6 +230,103 @@ struct ImportedFolderBookmark: Identifiable, Codable, Hashable {
     let displayName: String
     let bookmarkData: Data
     let dateAdded: Date
+}
+
+enum RemoteServerProtocol: String, CaseIterable, Codable, Hashable, Identifiable {
+    case ftp
+    case webdav
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .ftp: return "FTP（ASUS 路由器推薦）"
+        case .webdav: return "WebDAV（NAS / 網盤）"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .ftp: return "FTP"
+        case .webdav: return "WebDAV"
+        }
+    }
+
+    var defaultPort: Int {
+        switch self {
+        case .ftp: return 21
+        case .webdav: return 443
+        }
+    }
+}
+
+struct RemoteServerConfig: Identifiable, Codable, Hashable {
+    let id: UUID
+    var name: String
+    var protocolType: RemoteServerProtocol
+    var host: String
+    var port: Int
+    var username: String
+    var basePath: String
+    var useHTTPS: Bool
+    var allowInsecureTLS: Bool
+    let dateAdded: Date
+
+    var normalizedBasePath: String {
+        let trimmed = basePath.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return "/" }
+        var p = trimmed
+        if !p.hasPrefix("/") { p = "/" + p }
+        while p.count > 1 && p.hasSuffix("/") {
+            p.removeLast()
+        }
+        return p
+    }
+
+    var endpointSummary: String {
+        let scheme: String
+        switch protocolType {
+        case .ftp: scheme = "ftp"
+        case .webdav: scheme = useHTTPS ? "https" : "http"
+        }
+        return "\(scheme)://\(host):\(port)\(normalizedBasePath)"
+    }
+}
+
+struct RemoteDirectoryEntry: Identifiable, Hashable, Sendable {
+    let id: String
+    let name: String
+    let path: String
+    let isDirectory: Bool
+    let size: Int64
+
+    init(name: String, path: String, isDirectory: Bool, size: Int64 = 0) {
+        self.id = path
+        self.name = name
+        self.path = path
+        self.isDirectory = isDirectory
+        self.size = size
+    }
+}
+
+enum RemoteClientError: LocalizedError {
+    case invalidConfiguration(String)
+    case connectionFailed(String)
+    case timeout
+    case authenticationFailed
+    case serverError(String)
+    case cancelled
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidConfiguration(let msg): return "伺服器設定無效：\(msg)"
+        case .connectionFailed(let msg): return "無法連線至伺服器：\(msg)"
+        case .timeout: return "連線逾時，請確認手機已連上屋企 Wi-Fi 且路由器 FTP 已開啟。"
+        case .authenticationFailed: return "帳號或密碼錯誤，請檢查路由器 FTP 登入設定。"
+        case .serverError(let msg): return "伺服器回應錯誤：\(msg)"
+        case .cancelled: return "已取消傳輸。"
+        }
+    }
 }
 
 enum SleepTimerMode: Equatable, Hashable {

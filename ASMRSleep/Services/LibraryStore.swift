@@ -6,6 +6,7 @@ import UIKit
 final class LibraryStore: ObservableObject {
     @Published private(set) var works: [WorkItem] = []
     @Published private(set) var importedFolders: [ImportedFolderBookmark] = []
+    @Published private(set) var remoteServers: [RemoteServerConfig] = []
     @Published private(set) var customCoverURLs: [String: URL] = [:]
     @Published private(set) var hiddenWorkIDs: Set<String> = []
     @Published private(set) var favoriteWorkIDs: Set<String> = []
@@ -13,10 +14,13 @@ final class LibraryStore: ObservableObject {
     @Published private(set) var workVoiceActors: [String: [String]] = [:]
     @Published private(set) var playlists: [WorkPlaylist] = []
     @Published var isScanning: Bool = false
+    @Published var scanStatusText: String?
     @Published var searchText: String = ""
     @Published var lastErrorMessage: String?
 
     private let bookmarksKey = "asmrsleep.importedBookmarks.v1"
+    private let remoteServersKey = "asmrsleep.remoteServers.v1"
+    private let remoteDurationsKey = "asmrsleep.remoteTrackDurations.v1"
     private let workDatesKey = "asmrsleep.workDateAdded.v1"
     private let customCoversKey = "asmrsleep.customCovers.v1"
     private let hiddenWorksKey = "asmrsleep.hiddenWorks.v1"
@@ -28,6 +32,10 @@ final class LibraryStore: ObservableObject {
     /// Active security-scoped URLs kept open while the app is running
     private var activeScopedURLs: [UUID: URL] = [:]
     private var workDateMap: [String: Date] = [:]
+    private var remoteTrackDurations: [String: TimeInterval] = [:]
+    /// Cached remote catalogs keyed by `serverID.uuidString` so remote works show up instantly on app launch!
+    private var remoteCatalogByServerID: [String: [WorkItem]] = [:]
+    private var lastLocalDiscoveredWorks: [WorkItem] = []
     /// Persisted mapping: workID -> filename inside `Application Support/CustomCovers/`
     private var customCoverFileNames: [String: String] = [:]
     /// Auto-detected folder cover URLs (used when resetting a custom cover back to default)
@@ -36,6 +44,11 @@ final class LibraryStore: ObservableObject {
     init() {
         loadPersistedMetadata()
         ensureLocalWorksDirectoryExists()
+        let serversSnapshot = remoteServers
+        Task {
+            await RemoteMediaCache.shared.updateServers(serversSnapshot)
+        }
+        rebuildWorksListFromCurrentSources()
     }
 
     deinit {
@@ -177,6 +190,14 @@ final class LibraryStore: ObservableObject {
         return appSupport.appendingPathComponent("CustomCovers", isDirectory: true)
     }
 
+    private var remoteCatalogCacheFileURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        if !FileManager.default.fileExists(atPath: appSupport.path) {
+            try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
+        }
+        return appSupport.appendingPathComponent("RemoteCatalogCache.json")
+    }
+
     // MARK: - Custom Cover Management
 
     func coverURL(for work: WorkItem) -> URL? {
@@ -247,6 +268,13 @@ final class LibraryStore: ObservableObject {
 
     /// Permanently deletes the work's folder from disk (when writable) and removes it from the library.
     func deleteWorkPermanently(_ work: WorkItem) {
+        if work.isRemote {
+            Task {
+                await RemoteCacheObserver.shared.removeOfflinePin(for: work.id)
+            }
+            removeWorkFromLibrary(work)
+            return
+        }
         do {
             if FileManager.default.fileExists(atPath: work.folderURL.path) {
                 try FileManager.default.removeItem(at: work.folderURL)
@@ -257,6 +285,7 @@ final class LibraryStore: ObservableObject {
             hiddenWorkIDs.remove(work.id)
             saveHiddenWorks()
             works.removeAll { $0.id == work.id }
+            lastLocalDiscoveredWorks.removeAll { $0.id == work.id }
         } catch {
             // If disk deletion is denied by iOS sandbox, inform user and remove from library view
             lastErrorMessage = "無法刪除原始資料夾（可能為唯讀權限），已改為從 App 列表移除：\(error.localizedDescription)"
@@ -448,15 +477,116 @@ final class LibraryStore: ObservableObject {
         }
     }
 
+    // MARK: - Remote Servers (FTP / WebDAV)
+
+    @discardableResult
+    func saveAndScanRemoteServer(_ config: RemoteServerConfig, password: String) async throws -> Int {
+        if let idx = remoteServers.firstIndex(where: { $0.id == config.id }) {
+            remoteServers[idx] = config
+        } else {
+            remoteServers.insert(config, at: 0)
+        }
+        RemotePasswordStore.savePassword(password, for: config.id)
+        saveRemoteServers()
+        await RemoteMediaCache.shared.updateServers(remoteServers)
+
+        return try await rescanSingleRemoteServer(config)
+    }
+
+    @discardableResult
+    func rescanSingleRemoteServer(_ config: RemoteServerConfig) async throws -> Int {
+        scanStatusText = "正在掃描「\(config.name)」…"
+        defer { scanStatusText = nil }
+
+        let password = RemotePasswordStore.loadPassword(for: config.id)
+        let discovered = try await RemoteLibraryScanner.scanServer(
+            config: config,
+            password: password,
+            existingDateMap: workDateMap,
+            existingDurations: remoteTrackDurations
+        )
+        remoteCatalogByServerID[config.id.uuidString] = discovered
+        saveRemoteCatalogCache()
+        rebuildWorksListFromCurrentSources()
+        return discovered.count
+    }
+
+    func removeRemoteServer(_ server: RemoteServerConfig) {
+        remoteServers.removeAll { $0.id == server.id }
+        remoteCatalogByServerID.removeValue(forKey: server.id.uuidString)
+        RemotePasswordStore.deletePassword(for: server.id)
+        saveRemoteServers()
+        saveRemoteCatalogCache()
+        let snapshot = remoteServers
+        Task {
+            await RemoteMediaCache.shared.updateServers(snapshot)
+        }
+        rebuildWorksListFromCurrentSources()
+    }
+
+    /// Updates and persists a remote track's discovered duration once loaded/played.
+    func recordTrackDuration(_ duration: TimeInterval, trackID: String, workID: String) {
+        guard duration.isFinite && duration > 0.5 else { return }
+        if let existing = remoteTrackDurations[trackID], abs(existing - duration) < 1.0 {
+            return
+        }
+        remoteTrackDurations[trackID] = duration
+        saveRemoteTrackDurations()
+
+        // Update in-memory catalog & works list smoothly
+        var didUpdateCatalog = false
+        for (serverKey, list) in remoteCatalogByServerID {
+            if let wIdx = list.firstIndex(where: { $0.id == workID }) {
+                var updatedList = list
+                let oldWork = updatedList[wIdx]
+                let updatedTracks = oldWork.tracks.map { trk -> TrackItem in
+                    guard trk.id == trackID else { return trk }
+                    return TrackItem(
+                        id: trk.id,
+                        orderIndex: trk.orderIndex,
+                        parsedNumber: trk.parsedNumber,
+                        title: trk.title,
+                        duration: duration,
+                        audioURLs: trk.audioURLs,
+                        videoVariants: trk.videoVariants,
+                        subtitles: trk.subtitles
+                    )
+                }
+                updatedList[wIdx] = WorkItem(
+                    id: oldWork.id,
+                    title: oldWork.title,
+                    circleName: oldWork.circleName,
+                    folderURL: oldWork.folderURL,
+                    rootBookmarkID: oldWork.rootBookmarkID,
+                    coverImageURL: oldWork.coverImageURL,
+                    dateAdded: oldWork.dateAdded,
+                    tracks: updatedTracks,
+                    allVideos: oldWork.allVideos,
+                    allSubtitles: oldWork.allSubtitles
+                )
+                remoteCatalogByServerID[serverKey] = updatedList
+                didUpdateCatalog = true
+                break
+            }
+        }
+        if didUpdateCatalog {
+            saveRemoteCatalogCache()
+            rebuildWorksListFromCurrentSources()
+        }
+    }
+
     // MARK: - Scanning
 
-    func rescanLibrary() async {
+    func rescanLibrary(includeRemote: Bool = true) async {
         guard !isScanning else { return }
         isScanning = true
-        defer { isScanning = false }
+        defer {
+            isScanning = false
+            scanStatusText = nil
+        }
 
-        var allDiscoveredWorks: [WorkItem] = []
-        var seenWorkIDs = Set<String>()
+        var localDiscovered: [WorkItem] = []
+        var seenLocalIDs = Set<String>()
 
         // 1. Scan local Documents directory (for folders copied via iOS Files app / Finder / iTunes)
         let localWorks = await LibraryScanner.scanRoot(
@@ -464,9 +594,9 @@ final class LibraryStore: ObservableObject {
             rootBookmarkID: nil,
             existingDateMap: workDateMap
         )
-        for work in localWorks where !seenWorkIDs.contains(work.id) {
-            seenWorkIDs.insert(work.id)
-            allDiscoveredWorks.append(work)
+        for work in localWorks where !seenLocalIDs.contains(work.id) {
+            seenLocalIDs.insert(work.id)
+            localDiscovered.append(work)
         }
 
         // 2. Scan all user-imported folders via security-scoped bookmarks
@@ -479,13 +609,51 @@ final class LibraryStore: ObservableObject {
                 rootBookmarkID: bookmark.id,
                 existingDateMap: workDateMap
             )
-            for work in found where !seenWorkIDs.contains(work.id) {
+            for work in found where !seenLocalIDs.contains(work.id) {
+                seenLocalIDs.insert(work.id)
+                localDiscovered.append(work)
+            }
+        }
+
+        lastLocalDiscoveredWorks = localDiscovered
+        rebuildWorksListFromCurrentSources()
+
+        // 3. Scan configured remote FTP / WebDAV servers (falls back cleanly to cached catalog if away from home Wi-Fi!)
+        if includeRemote && !remoteServers.isEmpty {
+            for server in remoteServers {
+                scanStatusText = "正在同步「\(server.name)」…"
+                let password = RemotePasswordStore.loadPassword(for: server.id)
+                if let found = try? await RemoteLibraryScanner.scanServer(
+                    config: server,
+                    password: password,
+                    existingDateMap: workDateMap,
+                    existingDurations: remoteTrackDurations
+                ) {
+                    remoteCatalogByServerID[server.id.uuidString] = found
+                    saveRemoteCatalogCache()
+                    rebuildWorksListFromCurrentSources()
+                }
+            }
+        }
+    }
+
+    private func rebuildWorksListFromCurrentSources() {
+        var allDiscoveredWorks: [WorkItem] = []
+        var seenWorkIDs = Set<String>()
+
+        for work in lastLocalDiscoveredWorks where !seenWorkIDs.contains(work.id) {
+            seenWorkIDs.insert(work.id)
+            allDiscoveredWorks.append(work)
+        }
+
+        for server in remoteServers {
+            let remoteWorks = remoteCatalogByServerID[server.id.uuidString] ?? []
+            for work in remoteWorks where !seenWorkIDs.contains(work.id) {
                 seenWorkIDs.insert(work.id)
                 allDiscoveredWorks.append(work)
             }
         }
 
-        // Persist newly assigned Date Added timestamps and apply any user-set custom covers
         var updatedMap = workDateMap
         var newDefaultCovers: [String: URL] = [:]
         var finalWorks: [WorkItem] = []
@@ -506,13 +674,24 @@ final class LibraryStore: ObservableObject {
                     folderURL: work.folderURL,
                     rootBookmarkID: work.rootBookmarkID,
                     coverImageURL: customURL,
-                    dateAdded: work.dateAdded,
+                    dateAdded: updatedMap[work.id] ?? work.dateAdded,
                     tracks: work.tracks,
                     allVideos: work.allVideos,
                     allSubtitles: work.allSubtitles
                 ))
             } else {
-                finalWorks.append(work)
+                finalWorks.append(WorkItem(
+                    id: work.id,
+                    title: work.title,
+                    circleName: work.circleName,
+                    folderURL: work.folderURL,
+                    rootBookmarkID: work.rootBookmarkID,
+                    coverImageURL: work.coverImageURL,
+                    dateAdded: updatedMap[work.id] ?? work.dateAdded,
+                    tracks: work.tracks,
+                    allVideos: work.allVideos,
+                    allSubtitles: work.allSubtitles
+                ))
             }
         }
         defaultCoverURLs = newDefaultCovers
@@ -548,6 +727,21 @@ final class LibraryStore: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: bookmarksKey),
            let decoded = try? JSONDecoder().decode([ImportedFolderBookmark].self, from: data) {
             importedFolders = decoded
+        }
+
+        if let data = UserDefaults.standard.data(forKey: remoteServersKey),
+           let decoded = try? JSONDecoder().decode([RemoteServerConfig].self, from: data) {
+            remoteServers = decoded
+        }
+
+        if let data = UserDefaults.standard.data(forKey: remoteDurationsKey),
+           let decoded = try? JSONDecoder().decode([String: TimeInterval].self, from: data) {
+            remoteTrackDurations = decoded
+        }
+
+        if let data = try? Data(contentsOf: remoteCatalogCacheFileURL),
+           let decoded = try? JSONDecoder().decode([String: [WorkItem]].self, from: data) {
+            remoteCatalogByServerID = decoded
         }
 
         if let data = UserDefaults.standard.data(forKey: workDatesKey),
@@ -633,6 +827,24 @@ final class LibraryStore: ObservableObject {
     private func saveBookmarks() {
         if let data = try? JSONEncoder().encode(importedFolders) {
             UserDefaults.standard.set(data, forKey: bookmarksKey)
+        }
+    }
+
+    private func saveRemoteServers() {
+        if let data = try? JSONEncoder().encode(remoteServers) {
+            UserDefaults.standard.set(data, forKey: remoteServersKey)
+        }
+    }
+
+    private func saveRemoteTrackDurations() {
+        if let data = try? JSONEncoder().encode(remoteTrackDurations) {
+            UserDefaults.standard.set(data, forKey: remoteDurationsKey)
+        }
+    }
+
+    private func saveRemoteCatalogCache() {
+        if let data = try? JSONEncoder().encode(remoteCatalogByServerID) {
+            try? data.write(to: remoteCatalogCacheFileURL, options: .atomic)
         }
     }
 

@@ -208,30 +208,59 @@ struct FullPlayerView: View {
                     }
 
                     if engine.isLoadingMedia {
-                        ProgressView()
-                            .tint(.white)
-                            .padding(12)
-                            .background(.black.opacity(0.55), in: Circle())
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        remoteOrLocalLoadingOverlay
                     }
                 }
             } else if engine.isSubtitleModeEnabled {
                 liveSubtitleReaderView
             } else {
                 // 4:3 (560x420) DLsite Cover Art
-                CoverImageView(
-                    url: engine.currentWork?.coverImageURL,
-                    cornerRadius: 16,
-                    aspectRatio: 4.0 / 3.0,
-                    maxPixelSize: 1080
-                )
-                .shadow(color: .black.opacity(0.45), radius: 24, x: 0, y: 14)
-                .scaleEffect(engine.isPlaying ? 1.0 : 0.92)
-                .animation(.spring(response: 0.45, dampingFraction: 0.78), value: engine.isPlaying)
+                ZStack {
+                    CoverImageView(
+                        url: engine.currentWork?.coverImageURL,
+                        cornerRadius: 16,
+                        aspectRatio: 4.0 / 3.0,
+                        maxPixelSize: 1080
+                    )
+                    .shadow(color: .black.opacity(0.45), radius: 24, x: 0, y: 14)
+                    .scaleEffect(engine.isPlaying ? 1.0 : 0.92)
+                    .animation(.spring(response: 0.45, dampingFraction: 0.78), value: engine.isPlaying)
+
+                    if engine.remoteLoadingStatus != nil {
+                        remoteOrLocalLoadingOverlay
+                    }
+                }
             }
         }
         .frame(maxWidth: .infinity)
         .frame(height: engine.isSubtitleModeEnabled ? 310 : 270)
+    }
+
+    private var remoteOrLocalLoadingOverlay: some View {
+        VStack(spacing: 8) {
+            if let prog = engine.remoteLoadingProgress, prog > 0 {
+                ProgressView(value: prog)
+                    .tint(.white)
+                    .frame(width: 140)
+            } else {
+                ProgressView()
+                    .tint(.white)
+            }
+
+            if let status = engine.remoteLoadingStatus {
+                Text(status)
+                    .font(.caption.weight(.semibold).monospacedDigit())
+                    .foregroundStyle(.white)
+                    .lineLimit(1)
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 12)
+        .background(.black.opacity(0.68), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(.white.opacity(0.18), lineWidth: 0.6)
+        )
     }
 
     /// Apple Music Lyrics-inspired live auto-scrolling `.vtt`/`.srt`/`.lrc` viewer & `.txt` 台本 reader!
@@ -499,7 +528,9 @@ struct FullPlayerView: View {
             HStack {
                 Text(TimeFormatterHelper.format(displayTime))
                 Spacer()
-                if engine.isLoadingMedia {
+                if let remoteStatus = engine.remoteLoadingStatus {
+                    Text(remoteStatus)
+                } else if engine.isLoadingMedia {
                     Text("載入中…")
                 } else {
                     Text(TimeFormatterHelper.formatRemaining(current: displayTime, total: engine.duration))

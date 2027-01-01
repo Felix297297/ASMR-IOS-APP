@@ -11,6 +11,7 @@ struct SideDrawerView: View {
     let onOpenSleepTimer: () -> Void
     let onAddFolder: () -> Void
     let onOpenFolderManager: () -> Void
+    let onOpenServerManager: () -> Void
 
     var body: some View {
         ZStack(alignment: .trailing) {
@@ -102,6 +103,24 @@ struct SideDrawerView: View {
                             .overlay(Color.white.opacity(0.10))
                             .padding(.vertical, 10)
                             .padding(.horizontal, 18)
+
+                        // Home Server & Cache Manager (FTP / WebDAV)
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                isPresented = false
+                            }
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                                onOpenServerManager()
+                            }
+                        } label: {
+                            drawerActionRowContent(
+                                icon: "externaldrive.connected.to.line.below",
+                                title: "屋企伺服器 / 快取",
+                                badge: library.remoteServers.isEmpty ? nil : "\(library.remoteServers.count)",
+                                isHighlighted: !library.remoteServers.isEmpty
+                            )
+                        }
+                        .buttonStyle(.plain)
 
                         // Quick Folder actions
                         Button {

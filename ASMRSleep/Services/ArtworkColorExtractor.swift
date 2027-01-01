@@ -22,18 +22,46 @@ final class ArtworkColorCache {
         guard let url else {
             return .fallback
         }
+
+        // For remote cover URLs, only read if already cached locally; never cache `.fallback` permanently!
+        let localURL: URL
+        if url.isRemoteASMRURL {
+            guard let cached = RemoteMediaCache.cachedCoverFileURLSync(for: url) else {
+                return .fallback
+            }
+            localURL = cached
+        } else {
+            localURL = url
+        }
+
+        let cacheKey = localURL.path
         lock.lock()
-        if let existing = cache[url.path] {
+        if let existing = cache[cacheKey] {
             lock.unlock()
             return existing
         }
         lock.unlock()
 
-        let extracted = Self.extractPalette(from: url) ?? .fallback
+        let extracted = Self.extractPalette(from: localURL) ?? .fallback
         lock.lock()
-        cache[url.path] = extracted
+        cache[cacheKey] = extracted
         lock.unlock()
         return extracted
+    }
+
+    /// Asynchronously fetches a remote cover image if needed and extracts its Apple Music palette.
+    func paletteAsync(for url: URL?) async -> ArtworkPalette {
+        guard let url else { return .fallback }
+        if !url.isRemoteASMRURL {
+            return palette(for: url)
+        }
+        if let cached = RemoteMediaCache.cachedCoverFileURLSync(for: url) {
+            return palette(for: cached)
+        }
+        guard let localURL = await RemoteMediaCache.shared.resolveCoverFileURL(for: url) else {
+            return .fallback
+        }
+        return palette(for: localURL)
     }
 
     func dominantColor(for url: URL?) -> Color {

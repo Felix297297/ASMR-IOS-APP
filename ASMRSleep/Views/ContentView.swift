@@ -18,14 +18,29 @@ struct ContentView: View {
     @State private var showSleepTimerSheet: Bool = false
     @State private var showFolderPicker: Bool = false
     @State private var showFolderManager: Bool = false
+    @State private var showServerManager: Bool = false
     @State private var showFullPlayer: Bool = false
 
     var body: some View {
         ZStack(alignment: .bottom) {
             NavigationStack(path: $navigationPath) {
                 VStack(spacing: 0) {
-                    // Top Bar: Search Field + Add Folder + Top-Right Hamburger Menu (`≡`)
+                    // Top Bar: Search Field + Add Folder/Server + Top-Right Hamburger Menu (`≡`)
                     topSearchAndControlsBar
+
+                    // Subtle live sync banner when scanning a remote home server
+                    if let scanStatus = library.scanStatusText {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                                .scaleEffect(0.75)
+                            Text(scanStatus)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 6)
+                    }
 
                     // Subtle section heading when browsing a non-default section from the drawer
                     if selectedSection != .library {
@@ -56,6 +71,9 @@ struct ContentView: View {
                                 },
                                 onAddFolderTap: {
                                     showFolderPicker = true
+                                },
+                                onAddServerTap: {
+                                    showServerManager = true
                                 }
                             )
 
@@ -158,6 +176,9 @@ struct ContentView: View {
                     },
                     onOpenFolderManager: {
                         showFolderManager = true
+                    },
+                    onOpenServerManager: {
+                        showServerManager = true
                     }
                 )
                 .zIndex(10)
@@ -177,9 +198,19 @@ struct ContentView: View {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
                         showFolderPicker = true
                     }
+                },
+                onOpenServerManager: {
+                    showFolderManager = false
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                        showServerManager = true
+                    }
                 }
             )
             .environmentObject(library)
+        }
+        .sheet(isPresented: $showServerManager) {
+            RemoteServerManagerSheet()
+                .environmentObject(library)
         }
         .sheet(isPresented: $showSleepTimerSheet) {
             SleepTimerSheetView()
@@ -192,18 +223,27 @@ struct ContentView: View {
                 .presentationDragIndicator(.hidden)
         }
         .alert("提示", isPresented: Binding(
-            get: { library.lastErrorMessage != nil },
-            set: { if !$0 { library.lastErrorMessage = nil } }
+            get: { library.lastErrorMessage != nil || engine.lastPlaybackError != nil },
+            set: {
+                if !$0 {
+                    library.lastErrorMessage = nil
+                    engine.lastPlaybackError = nil
+                }
+            }
         )) {
             Button("確定", role: .cancel) {
                 library.lastErrorMessage = nil
+                engine.lastPlaybackError = nil
             }
         } message: {
-            Text(library.lastErrorMessage ?? "")
+            Text(engine.lastPlaybackError ?? library.lastErrorMessage ?? "")
         }
         .task {
             engine.libraryWorksProvider = { [weak library] in
                 library?.works ?? []
+            }
+            engine.trackDurationObserver = { [weak library] trackID, workID, duration in
+                library?.recordTrackDuration(duration, trackID: trackID, workID: workID)
             }
             await library.rescanLibrary()
         }
@@ -242,9 +282,27 @@ struct ContentView: View {
                     .fill(Color(uiColor: .secondarySystemBackground))
             )
 
-            // Quick Add Folder button
-            Button {
-                showFolderPicker = true
+            // Quick Add Folder / Home Server Menu button
+            Menu {
+                Button {
+                    showServerManager = true
+                } label: {
+                    Label("連接屋企伺服器 (FTP / WebDAV)", systemImage: "externaldrive.connected.to.line.below")
+                }
+
+                Button {
+                    showFolderPicker = true
+                } label: {
+                    Label("新增本機／檔案資料夾", systemImage: "folder.badge.plus")
+                }
+
+                Divider()
+
+                Button {
+                    showFolderManager = true
+                } label: {
+                    Label("管理資料夾", systemImage: "folder.fill.badge.gearshape")
+                }
             } label: {
                 ZStack {
                     if library.isScanning {
@@ -262,8 +320,7 @@ struct ContentView: View {
                         .fill(Color(uiColor: .secondarySystemBackground))
                 )
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("新增資料夾")
+            .accessibilityLabel("新增資料夾或屋企伺服器")
 
             // Top-Right Three-Lines Hamburger Menu Button (`≡`) -> opens Image 2 Side Drawer!
             Button {
@@ -295,6 +352,7 @@ struct FolderManagerSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let onAddFolder: () -> Void
+    let onOpenServerManager: () -> Void
 
     var body: some View {
         NavigationStack {
@@ -303,7 +361,14 @@ struct FolderManagerSheet: View {
                     Button {
                         onAddFolder()
                     } label: {
-                        Label("新增資料夾", systemImage: "folder.badge.plus")
+                        Label("新增本機／檔案資料夾", systemImage: "folder.badge.plus")
+                            .font(.body.weight(.semibold))
+                    }
+
+                    Button {
+                        onOpenServerManager()
+                    } label: {
+                        Label("屋企伺服器與快取管理 (FTP / WebDAV)", systemImage: "externaldrive.connected.to.line.below")
                             .font(.body.weight(.semibold))
                     }
                 }

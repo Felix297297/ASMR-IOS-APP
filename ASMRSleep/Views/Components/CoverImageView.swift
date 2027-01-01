@@ -52,7 +52,7 @@ struct CoverImageView: View {
         .aspectRatio(aspectRatio, contentMode: .fit)
         .clipped()
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .task(id: url?.path ?? "none") {
+        .task(id: url?.absoluteString ?? "none") {
             await loadImage()
         }
     }
@@ -63,15 +63,28 @@ struct CoverImageView: View {
             return
         }
 
-        let cacheKey = "\(url.path)#\(Int(maxPixelSize))"
+        let cacheKey = "\(url.absoluteString)#\(Int(maxPixelSize))"
         if let cached = CoverThumbnailCache.shared.image(for: cacheKey) {
             loadedImage = cached
             return
         }
 
+        let localURL: URL
+        if url.isRemoteASMRURL {
+            if let syncCached = RemoteMediaCache.cachedCoverFileURLSync(for: url) {
+                localURL = syncCached
+            } else if let fetched = await RemoteMediaCache.shared.resolveCoverFileURL(for: url) {
+                localURL = fetched
+            } else {
+                return
+            }
+        } else {
+            localURL = url
+        }
+
         let targetPixels = maxPixelSize
         let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
-            Self.downsample(url: url, maxDimension: targetPixels)
+            Self.downsample(url: localURL, maxDimension: targetPixels)
         }.value
 
         if let decoded {

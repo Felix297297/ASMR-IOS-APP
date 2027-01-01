@@ -71,6 +71,34 @@ actor LosslessAlacCache {
         activeBackgroundKey = nil
     }
 
+    func currentCacheBytes() -> Int64 {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: cacheDirectory,
+            includingPropertiesForKeys: [.fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return 0
+        }
+        var total: Int64 = 0
+        for u in urls {
+            if let size = (try? u.resourceValues(forKeys: [.fileSizeKey]).fileSize) {
+                total += Int64(size)
+            }
+        }
+        return total
+    }
+
+    func clearAll() {
+        cancelActiveConversion()
+        let fm = FileManager.default
+        if let urls = try? fm.contentsOfDirectory(at: cacheDirectory, includingPropertiesForKeys: nil) {
+            for u in urls {
+                try? fm.removeItem(at: u)
+            }
+        }
+    }
+
     private func finishBackgroundTask(key: String, protectedURL: URL?) {
         if activeBackgroundKey == key {
             activeBackgroundTask = nil
