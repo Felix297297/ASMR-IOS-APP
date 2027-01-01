@@ -632,7 +632,8 @@ final class LibraryStore: ObservableObject {
                         duration: duration,
                         audioURLs: trk.audioURLs,
                         videoVariants: trk.videoVariants,
-                        subtitles: trk.subtitles
+                        subtitles: trk.subtitles,
+                        sectionName: trk.sectionName
                     )
                 }
                 updatedList[wIdx] = WorkItem(
@@ -667,7 +668,8 @@ final class LibraryStore: ObservableObject {
                         duration: duration,
                         audioURLs: trk.audioURLs,
                         videoVariants: trk.videoVariants,
-                        subtitles: trk.subtitles
+                        subtitles: trk.subtitles,
+                        sectionName: trk.sectionName
                     )
                 }
                 works[idx] = WorkItem(
@@ -951,7 +953,8 @@ final class LibraryStore: ObservableObject {
                             duration: trk.duration,
                             audioURLs: trk.audioURLs,
                             videoVariants: trk.videoVariants,
-                            subtitles: trk.subtitles
+                            subtitles: trk.subtitles,
+                            sectionName: trk.sectionName
                         )
                     }
 

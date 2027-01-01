@@ -298,4 +298,17 @@ enum FilenameParser {
 
         return .other
     }
+
+    /// Formats a bonus/appendix folder name into a clean Apple Music section header (e.g. "05_特典" -> "特典", "附錄" -> "附錄").
+    static func cleanBonusSectionTitle(from folderName: String) -> String {
+        let trimmed = folderName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "附錄" }
+        if let range = trimmed.range(of: #"^\d+[\s._\-]+"#, options: .regularExpression) {
+            let rest = String(trimmed[range.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            if !rest.isEmpty {
+                return rest
+            }
+        }
+        return trimmed
+    }
 }

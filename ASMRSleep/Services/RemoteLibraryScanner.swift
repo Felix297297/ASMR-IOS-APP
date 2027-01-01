@@ -302,7 +302,7 @@ enum RemoteLibraryScanner {
 
     private struct HarvestedRemoteContent {
         var audioBuckets: [AudioSourceType: [URL]] = [:]
-        var bonusAudioBuckets: [AudioSourceType: [URL]] = [:]
+        var bonusAudioEntries: [(sectionName: String, source: AudioSourceType, url: URL)] = []
         var videoFiles: [URL] = []
         var subtitleItems: [SubtitleItem] = []
         var rootImageFiles: [URL] = []
@@ -320,6 +320,7 @@ enum RemoteLibraryScanner {
         inMp3: Bool,
         inScript: Bool,
         inBonus: Bool,
+        bonusSectionName: String?,
         sourceLabel: String,
         into content: inout HarvestedRemoteContent
     ) async throws {
@@ -345,7 +346,11 @@ enum RemoteLibraryScanner {
                     sourceType = isLossless ? .flac : .mp3
                 }
                 if inBonus {
-                    content.bonusAudioBuckets[sourceType, default: []].append(remoteURL)
+                    content.bonusAudioEntries.append((
+                        sectionName: bonusSectionName ?? "附錄",
+                        source: sourceType,
+                        url: remoteURL
+                    ))
                 } else {
                     content.audioBuckets[sourceType, default: []].append(remoteURL)
                 }
@@ -389,6 +394,7 @@ enum RemoteLibraryScanner {
             let nextMp3 = inMp3 || (category == .mp3)
             let nextScript = inScript || (category == .script)
             let nextBonus = inBonus || (category == .bonus)
+            let nextBonusSection = bonusSectionName ?? (category == .bonus ? FilenameParser.cleanBonusSectionTitle(from: sub.name) : nil)
 
             let nextSourceLabel: String
             if category == .seCut {
@@ -396,7 +402,7 @@ enum RemoteLibraryScanner {
             } else if category == .script {
                 nextSourceLabel = sub.name.count > 16 ? "台本" : sub.name
             } else if category == .bonus {
-                nextSourceLabel = sub.name.count > 12 ? "附錄" : sub.name
+                nextSourceLabel = FilenameParser.cleanBonusSectionTitle(from: sub.name)
             } else if depth == 0 && category == .other {
                 nextSourceLabel = "主資料夾"
             } else {
@@ -413,6 +419,7 @@ enum RemoteLibraryScanner {
                 inMp3: nextMp3,
                 inScript: nextScript,
                 inBonus: nextBonus,
+                bonusSectionName: nextBonusSection,
                 sourceLabel: nextSourceLabel,
                 into: &content
             )
@@ -448,6 +455,7 @@ enum RemoteLibraryScanner {
             inMp3: false,
             inScript: false,
             inBonus: false,
+            bonusSectionName: nil,
             sourceLabel: "主資料夾",
             into: &harvested
         )
@@ -455,14 +463,11 @@ enum RemoteLibraryScanner {
         for (source, urls) in harvested.audioBuckets {
             harvested.audioBuckets[source] = sortMediaURLs(urls)
         }
-        for (source, urls) in harvested.bonusAudioBuckets {
-            harvested.bonusAudioBuckets[source] = sortMediaURLs(urls)
-        }
         let videoFiles = sortMediaURLs(harvested.videoFiles)
 
         let preferredBackboneOrder: [AudioSourceType] = [.flac, .mp3, .seCutFlac, .seCutMp3, .seCut]
         let mainBackboneSource = preferredBackboneOrder.first(where: { !(harvested.audioBuckets[$0]?.isEmpty ?? true) })
-        let hasAnyBonusAudio = preferredBackboneOrder.contains(where: { !(harvested.bonusAudioBuckets[$0]?.isEmpty ?? true) })
+        let hasAnyBonusAudio = !harvested.bonusAudioEntries.isEmpty
         guard mainBackboneSource != nil || hasAnyBonusAudio else {
             return nil
         }
@@ -478,6 +483,7 @@ enum RemoteLibraryScanner {
             var audioURLs: [AudioSourceType: URL]
             var videos: [VideoVariant]
             var subtitles: [SubtitleItem]
+            var sectionName: String?
         }
 
         var drafts: [DraftTrack] = []
@@ -494,7 +500,8 @@ enum RemoteLibraryScanner {
                     duration: savedDur,
                     audioURLs: [backboneSource: url],
                     videos: [],
-                    subtitles: []
+                    subtitles: [],
+                    sectionName: nil
                 ))
             }
 
@@ -548,7 +555,8 @@ enum RemoteLibraryScanner {
                                 duration: existingDurations[trackID] ?? 0,
                                 audioURLs: [source: url],
                                 videos: [],
-                                subtitles: []
+                                subtitles: [],
+                                sectionName: nil
                             ))
                         }
                     }
@@ -556,28 +564,44 @@ enum RemoteLibraryScanner {
             }
         }
 
-        // Append bonus / appendix tracks (e.g. `附錄`, `おまけ`, `特典`) cleanly after main tracks!
-        let bonusStartIndex = drafts.count
-        for source in preferredBackboneOrder {
-            guard let urls = harvested.bonusAudioBuckets[source], !urls.isEmpty else { continue }
-            for url in urls {
-                let parsed = FilenameParser.parseTrackFilename(url.lastPathComponent)
-                if !parsed.normalizedKey.isEmpty,
-                   let matchIdx = drafts.indices.first(where: { $0 >= bonusStartIndex && drafts[$0].parsed.normalizedKey == parsed.normalizedKey && drafts[$0].audioURLs[source] == nil }) {
-                    drafts[matchIdx].audioURLs[source] = url
-                } else {
-                    let newOrder = drafts.count + 1
-                    let rawStem = FilenameParser.stripMediaAndSubtitleExtensions(from: url.lastPathComponent).lowercased()
-                    let trackID = "\(workID)#\(newOrder)"
-                    drafts.append(DraftTrack(
-                        orderIndex: newOrder,
-                        parsed: parsed,
-                        rawStem: rawStem,
-                        duration: existingDurations[trackID] ?? 0,
-                        audioURLs: [source: url],
-                        videos: [],
-                        subtitles: []
-                    ))
+        // Append bonus / appendix sections (`附錄`, `おまけ`, `特典`) cleanly after main tracks!
+        var bonusSectionOrder: [String] = []
+        var bonusBySection: [String: [AudioSourceType: [URL]]] = [:]
+        for entry in harvested.bonusAudioEntries {
+            if bonusBySection[entry.sectionName] == nil {
+                bonusSectionOrder.append(entry.sectionName)
+            }
+            bonusBySection[entry.sectionName, default: [:]][entry.source, default: []].append(entry.url)
+        }
+
+        for sectionTitle in bonusSectionOrder {
+            guard var sectionBuckets = bonusBySection[sectionTitle] else { continue }
+            for (src, urls) in sectionBuckets {
+                sectionBuckets[src] = sortMediaURLs(urls)
+            }
+            let sectionStartIndex = drafts.count
+            for source in preferredBackboneOrder {
+                guard let urls = sectionBuckets[source], !urls.isEmpty else { continue }
+                for url in urls {
+                    let parsed = FilenameParser.parseTrackFilename(url.lastPathComponent)
+                    if !parsed.normalizedKey.isEmpty,
+                       let matchIdx = drafts.indices.first(where: { $0 >= sectionStartIndex && drafts[$0].parsed.normalizedKey == parsed.normalizedKey && drafts[$0].audioURLs[source] == nil }) {
+                        drafts[matchIdx].audioURLs[source] = url
+                    } else {
+                        let newOrder = drafts.count + 1
+                        let rawStem = FilenameParser.stripMediaAndSubtitleExtensions(from: url.lastPathComponent).lowercased()
+                        let trackID = "\(workID)#\(newOrder)"
+                        drafts.append(DraftTrack(
+                            orderIndex: newOrder,
+                            parsed: parsed,
+                            rawStem: rawStem,
+                            duration: existingDurations[trackID] ?? 0,
+                            audioURLs: [source: url],
+                            videos: [],
+                            subtitles: [],
+                            sectionName: sectionTitle
+                        ))
+                    }
                 }
             }
         }
@@ -699,7 +723,8 @@ enum RemoteLibraryScanner {
                 duration: draft.duration,
                 audioURLs: draft.audioURLs,
                 videoVariants: sortedVideos,
-                subtitles: sortedSubs
+                subtitles: sortedSubs,
+                sectionName: draft.sectionName
             )
         }
 

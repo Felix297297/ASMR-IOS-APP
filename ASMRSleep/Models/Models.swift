@@ -124,6 +124,29 @@ struct TrackItem: Identifiable, Hashable, Codable {
     let audioURLs: [AudioSourceType: URL]
     let videoVariants: [VideoVariant]
     let subtitles: [SubtitleItem]
+    let sectionName: String?     // Optional Apple Music-style section title (e.g. "附錄", "特典", "おまけ"); nil = main story
+
+    init(
+        id: String,
+        orderIndex: Int,
+        parsedNumber: Int?,
+        title: String,
+        duration: TimeInterval,
+        audioURLs: [AudioSourceType: URL],
+        videoVariants: [VideoVariant],
+        subtitles: [SubtitleItem],
+        sectionName: String? = nil
+    ) {
+        self.id = id
+        self.orderIndex = orderIndex
+        self.parsedNumber = parsedNumber
+        self.title = title
+        self.duration = duration
+        self.audioURLs = audioURLs
+        self.videoVariants = videoVariants
+        self.subtitles = subtitles
+        self.sectionName = sectionName
+    }
 
     var availableAudioSources: [AudioSourceType] {
         audioURLs.keys.sorted { $0.sortOrder < $1.sortOrder }

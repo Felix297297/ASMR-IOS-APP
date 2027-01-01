@@ -44,6 +44,52 @@ struct WorkDetailView: View {
         library.voiceActors(for: work.id)
     }
 
+    private struct TrackDisplaySection: Identifiable {
+        let id: String
+        let title: String?
+        let items: [(flatIndex: Int, displayNumber: Int, track: TrackItem)]
+    }
+
+    private var trackSections: [TrackDisplaySection] {
+        let tracks = liveWork.tracks
+        let hasNamedSection = tracks.contains { !($0.sectionName ?? "").isEmpty }
+        guard hasNamedSection else {
+            let items = tracks.enumerated().map { idx, trk in
+                (flatIndex: idx, displayNumber: trk.orderIndex, track: trk)
+            }
+            return [TrackDisplaySection(id: "main", title: nil, items: items)]
+        }
+
+        var sections: [TrackDisplaySection] = []
+        var currentKey: String?
+        var currentItems: [(flatIndex: Int, displayNumber: Int, track: TrackItem)] = []
+
+        for (idx, trk) in tracks.enumerated() {
+            let rawSection = (trk.sectionName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = rawSection.isEmpty ? "本篇" : rawSection
+            if key != currentKey {
+                if let prevKey = currentKey, !currentItems.isEmpty {
+                    sections.append(TrackDisplaySection(
+                        id: "\(sections.count)-\(prevKey)",
+                        title: prevKey,
+                        items: currentItems
+                    ))
+                }
+                currentKey = key
+                currentItems = []
+            }
+            currentItems.append((flatIndex: idx, displayNumber: currentItems.count + 1, track: trk))
+        }
+        if let lastKey = currentKey, !currentItems.isEmpty {
+            sections.append(TrackDisplaySection(
+                id: "\(sections.count)-\(lastKey)",
+                title: lastKey,
+                items: currentItems
+            ))
+        }
+        return sections
+    }
+
     private var isFavorited: Bool {
         library.isFavorite(work.id)
     }
@@ -176,78 +222,92 @@ struct WorkDetailView: View {
                     metadataChipsSection
                         .padding(.horizontal, 18)
 
-                    // Track List (strict 1, 2, 3... order with auto-extracted titles)
+                    // Track List (strict 1, 2, 3... order; splits into Apple Music-style 本篇 / 附錄 sections when bonus tracks exist!)
                     LazyVStack(spacing: 0) {
-                        Divider()
-                            .overlay(Color.white.opacity(0.14))
-
-                        ForEach(Array(liveWork.tracks.enumerated()), id: \.element.id) { index, track in
-                            let isThisTrackPlaying = (engine.currentWork?.id == liveWork.id && engine.currentTrackIndex == index)
-
-                            Button {
-                                engine.play(work: liveWork, startingAt: index)
-                            } label: {
-                                HStack(spacing: 14) {
-                                    Group {
-                                        if isThisTrackPlaying {
-                                            Image(systemName: engine.isPlaying ? "waveform" : "pause.fill")
-                                                .font(.caption.weight(.bold))
-                                                .foregroundStyle(.white)
-                                        } else {
-                                            Text("\(track.orderIndex)")
-                                                .font(.subheadline.monospacedDigit())
-                                                .foregroundStyle(.white.opacity(0.58))
-                                        }
-                                    }
-                                    .frame(width: 26, alignment: .center)
-
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(track.title)
-                                            .font(.body.weight(isThisTrackPlaying ? .semibold : .regular))
-                                            .foregroundStyle(.white)
-                                            .lineLimit(2)
-                                            .multilineTextAlignment(.leading)
-
-                                        if track.hasVideo || track.hasSubtitles {
-                                            HStack(spacing: 8) {
-                                                if track.hasVideo {
-                                                    HStack(spacing: 3) {
-                                                        Image(systemName: "play.rectangle")
-                                                            .font(.caption2)
-                                                        Text(track.videoVariants.count > 1 ? "字幕視頻 (\(track.videoVariants.count))" : "字幕視頻")
-                                                            .font(.caption2)
-                                                    }
-                                                }
-                                                if track.hasSubtitles {
-                                                    HStack(spacing: 3) {
-                                                        Image(systemName: "captions.bubble")
-                                                            .font(.caption2)
-                                                        Text(track.subtitles.count > 1 ? "字幕/台本 (\(track.subtitles.count))" : "字幕/台本")
-                                                            .font(.caption2)
-                                                    }
-                                                }
-                                            }
-                                            .foregroundStyle(.white.opacity(0.60))
-                                        }
-                                    }
-
-                                    Spacer()
-
-                                    if track.duration > 0 {
-                                        Text(TimeFormatterHelper.format(track.duration))
-                                            .font(.caption.monospacedDigit())
-                                            .foregroundStyle(.white.opacity(0.60))
-                                    }
-                                }
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 13)
-                                .contentShape(Rectangle())
+                        ForEach(Array(trackSections.enumerated()), id: \.element.id) { secIdx, section in
+                            if let sectionTitle = section.title {
+                                Text(sectionTitle)
+                                    .font(.headline.weight(.bold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .padding(.horizontal, 18)
+                                    .padding(.top, secIdx == 0 ? 8 : 26)
+                                    .padding(.bottom, 6)
+                            } else {
+                                Divider()
+                                    .overlay(Color.white.opacity(0.14))
                             }
-                            .buttonStyle(.plain)
 
-                            Divider()
-                                .overlay(Color.white.opacity(0.14))
-                                .padding(.leading, 56)
+                            ForEach(section.items, id: \.track.id) { entry in
+                                let index = entry.flatIndex
+                                let track = entry.track
+                                let isThisTrackPlaying = (engine.currentWork?.id == liveWork.id && engine.currentTrackIndex == index)
+
+                                Button {
+                                    engine.play(work: liveWork, startingAt: index)
+                                } label: {
+                                    HStack(spacing: 14) {
+                                        Group {
+                                            if isThisTrackPlaying {
+                                                Image(systemName: engine.isPlaying ? "waveform" : "pause.fill")
+                                                    .font(.caption.weight(.bold))
+                                                    .foregroundStyle(.white)
+                                            } else {
+                                                Text("\(entry.displayNumber)")
+                                                    .font(.subheadline.monospacedDigit())
+                                                    .foregroundStyle(.white.opacity(0.58))
+                                            }
+                                        }
+                                        .frame(width: 26, alignment: .center)
+
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(track.title)
+                                                .font(.body.weight(isThisTrackPlaying ? .semibold : .regular))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(2)
+                                                .multilineTextAlignment(.leading)
+
+                                            if track.hasVideo || track.hasSubtitles {
+                                                HStack(spacing: 8) {
+                                                    if track.hasVideo {
+                                                        HStack(spacing: 3) {
+                                                            Image(systemName: "play.rectangle")
+                                                                .font(.caption2)
+                                                            Text(track.videoVariants.count > 1 ? "字幕視頻 (\(track.videoVariants.count))" : "字幕視頻")
+                                                                .font(.caption2)
+                                                        }
+                                                    }
+                                                    if track.hasSubtitles {
+                                                        HStack(spacing: 3) {
+                                                            Image(systemName: "captions.bubble")
+                                                                .font(.caption2)
+                                                            Text(track.subtitles.count > 1 ? "字幕/台本 (\(track.subtitles.count))" : "字幕/台本")
+                                                                .font(.caption2)
+                                                        }
+                                                    }
+                                                }
+                                                .foregroundStyle(.white.opacity(0.60))
+                                            }
+                                        }
+
+                                        Spacer()
+
+                                        if track.duration > 0 {
+                                            Text(TimeFormatterHelper.format(track.duration))
+                                                .font(.caption.monospacedDigit())
+                                                .foregroundStyle(.white.opacity(0.60))
+                                        }
+                                    }
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 13)
+                                    .contentShape(Rectangle())
+                                }
+                                .buttonStyle(.plain)
+
+                                Divider()
+                                    .overlay(Color.white.opacity(0.14))
+                                    .padding(.leading, 56)
+                            }
                         }
                     }
                     .padding(.top, 2)
