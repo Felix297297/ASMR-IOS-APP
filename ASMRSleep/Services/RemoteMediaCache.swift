@@ -266,30 +266,53 @@ final class RemoteCacheObserver: ObservableObject {
         let totalCount = max(urlsToFetch.count, 1)
         let workID = work.id
         let allProtected = urlsToFetch
+        let serverID = work.remoteServerID
+
+        let tracker = OfflineBatchProgressTracker(totalCount: totalCount)
 
         offlineWorkTask = Task { [weak self] in
-            var cachedFileNames = await RemoteMediaCache.shared.pinnedFiles(for: workID)
-            var completed = 0
+            let maxConcurrent = await RemoteMediaCache.shared.preferredOfflineConcurrency(for: serverID)
 
-            for url in urlsToFetch {
-                if Task.isCancelled { break }
-                let ext = url.pathExtension.lowercased()
-                let isImage = FilenameParser.imageExtensions.contains(ext)
+            let hadBackgroundInterrupt = await withTaskGroup(of: Bool.self, returning: Bool.self) { group in
+                var nextIndex = 0
+                var interruptedInBackground = false
 
-                if isImage {
-                    _ = await RemoteMediaCache.shared.resolveCoverFileURL(for: url, persistOffline: true)
-                } else {
-                    // Instant skip if already cached on disk (and promote to persistent offline directory)!
-                    if let existingLocal = RemoteMediaCache.cachedMediaFileURLSync(for: url) {
-                        cachedFileNames.insert(existingLocal.lastPathComponent)
-                        await RemoteMediaCache.shared.markWorkPinned(workID: workID, fileNames: cachedFileNames)
-                        OfflinePinnedCatalogStore.saveWork(work)
-                    } else {
-                        var downloadedSuccessfully = false
+                func enqueue(index idx: Int, into group: inout TaskGroup<Bool>) {
+                    let url = urlsToFetch[idx]
+                    group.addTask {
+                        if Task.isCancelled { return false }
+                        let ext = url.pathExtension.lowercased()
+                        let isImage = FilenameParser.imageExtensions.contains(ext)
+
+                        if isImage {
+                            _ = await RemoteMediaCache.shared.resolveCoverFileURL(for: url, persistOffline: true)
+                            let snap = tracker.markCompleted(index: idx)
+                            await MainActor.run {
+                                let obs = RemoteCacheObserver.shared
+                                guard obs.downloadingWorkID == workID else { return }
+                                obs.downloadingWorkProgress = snap.fraction
+                                obs.downloadingWorkStatus = snap.formattedLabel
+                            }
+                            return false
+                        }
+
+                        // Instant skip if already cached on disk (and promote to persistent offline directory)!
+                        if let existingLocal = RemoteMediaCache.cachedMediaFileURLSync(for: url) {
+                            await RemoteMediaCache.shared.appendPinnedFile(workID: workID, fileName: existingLocal.lastPathComponent)
+                            OfflinePinnedCatalogStore.saveWork(work)
+                            let snap = tracker.markCompleted(index: idx)
+                            await MainActor.run {
+                                let obs = RemoteCacheObserver.shared
+                                guard obs.downloadingWorkID == workID else { return }
+                                obs.downloadingWorkProgress = snap.fraction
+                                obs.downloadingWorkStatus = snap.formattedLabel
+                            }
+                            return false
+                        }
+
                         for attempt in 0..<2 {
-                            if Task.isCancelled { break }
+                            if Task.isCancelled { return false }
                             do {
-                                let baseIndex = completed
                                 let localURL = try await RemoteMediaCache.shared.resolveMediaFileURL(
                                     for: url,
                                     protectedURLs: allProtected,
@@ -297,51 +320,77 @@ final class RemoteCacheObserver: ObservableObject {
                                     useBackgroundSession: true,
                                     persistOffline: true,
                                     onProgress: { prog in
-                                        let fileFrac = prog.fraction ?? 0
-                                        let overall = (Double(baseIndex) + fileFrac) / Double(totalCount)
-                                        Task { @MainActor in
-                                            let obs = RemoteCacheObserver.shared
-                                            guard obs.downloadingWorkID == workID else { return }
-                                            obs.downloadingWorkProgress = overall
-                                            obs.downloadingWorkStatus = "快取離線中 (\(baseIndex + 1)/\(totalCount)) · \(Int(overall * 100))%"
+                                        if let snap = tracker.update(index: idx, fraction: prog.fraction ?? 0, bytesDownloaded: prog.bytesDownloaded) {
+                                            Task { @MainActor in
+                                                let obs = RemoteCacheObserver.shared
+                                                guard obs.downloadingWorkID == workID else { return }
+                                                obs.downloadingWorkProgress = snap.fraction
+                                                obs.downloadingWorkStatus = snap.formattedLabel
+                                            }
                                         }
                                     }
                                 )
-                                cachedFileNames.insert(localURL.lastPathComponent)
-                                await RemoteMediaCache.shared.markWorkPinned(workID: workID, fileNames: cachedFileNames)
+                                await RemoteMediaCache.shared.appendPinnedFile(workID: workID, fileName: localURL.lastPathComponent)
                                 OfflinePinnedCatalogStore.saveWork(work)
-                                downloadedSuccessfully = true
-                                break
+                                let snap = tracker.markCompleted(index: idx)
+                                await MainActor.run {
+                                    let obs = RemoteCacheObserver.shared
+                                    guard obs.downloadingWorkID == workID else { return }
+                                    obs.downloadingWorkProgress = snap.fraction
+                                    obs.downloadingWorkStatus = snap.formattedLabel
+                                }
+                                return false
                             } catch {
-                                if Task.isCancelled { break }
-                                let isInBackground = (UIApplication.shared.applicationState != .active)
+                                if Task.isCancelled { return false }
+                                let isInBackground = await MainActor.run {
+                                    UIApplication.shared.applicationState != .active
+                                }
                                 if isInBackground {
-                                    self?.pendingResumeJob = (work: work, preferredAudio: preferredAudio, includeVideos: includeVideos)
-                                    self?.downloadingWorkStatus = "背景暫停（返回 App 自動續傳）"
-                                    self?.offlineWorkTask = nil
-                                    self?.endOfflineBackgroundTask()
-                                    await self?.refreshStats()
-                                    return
+                                    return true
                                 }
                                 if attempt == 0 {
-                                    self?.downloadingWorkStatus = "連線重試中 (\(completed + 1)/\(totalCount))…"
-                                    try? await Task.sleep(nanoseconds: 800_000_000)
+                                    try? await Task.sleep(nanoseconds: 600_000_000)
                                     continue
                                 }
-                                self?.downloadingWorkStatus = "下載中斷：\(error.localizedDescription)"
-                                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                                break
+                                await MainActor.run {
+                                    let obs = RemoteCacheObserver.shared
+                                    if obs.downloadingWorkID == workID {
+                                        obs.downloadingWorkStatus = "下載中斷：\(error.localizedDescription)"
+                                    }
+                                }
+                                return false
                             }
                         }
-                        if !downloadedSuccessfully {
-                            break
-                        }
+                        return false
                     }
                 }
-                completed += 1
-                if self?.downloadingWorkID == workID {
-                    self?.downloadingWorkProgress = Double(completed) / Double(totalCount)
+
+                while nextIndex < min(maxConcurrent, urlsToFetch.count) {
+                    enqueue(index: nextIndex, into: &group)
+                    nextIndex += 1
                 }
+
+                while let bgInterrupted = await group.next() {
+                    if bgInterrupted {
+                        interruptedInBackground = true
+                        group.cancelAll()
+                        break
+                    }
+                    if nextIndex < urlsToFetch.count && !Task.isCancelled {
+                        enqueue(index: nextIndex, into: &group)
+                        nextIndex += 1
+                    }
+                }
+                return interruptedInBackground
+            }
+
+            if hadBackgroundInterrupt {
+                self?.pendingResumeJob = (work: work, preferredAudio: preferredAudio, includeVideos: includeVideos)
+                self?.downloadingWorkStatus = "背景暫停（返回 App 自動續傳）"
+                self?.offlineWorkTask = nil
+                self?.endOfflineBackgroundTask()
+                await self?.refreshStats()
+                return
             }
 
             if self?.downloadingWorkID == workID {
@@ -361,6 +410,81 @@ final class RemoteCacheObserver: ObservableObject {
         formatter.allowedUnits = [.useMB, .useGB]
         formatter.countStyle = .file
         return formatter.string(fromByteCount: max(0, bytes))
+    }
+}
+
+/// Thread-safe progress & aggregate transfer speed aggregator across parallel offline download workers.
+private final class OfflineBatchProgressTracker: @unchecked Sendable {
+    struct Snapshot: Sendable {
+        let fraction: Double
+        let formattedLabel: String
+    }
+
+    private let lock = NSLock()
+    private let totalCount: Int
+    private var completedCount: Int = 0
+    private var inFlightFractions: [Int: Double] = [:]
+    private var inFlightBytes: [Int: Int64] = [:]
+    private var completedBytes: Int64 = 0
+    private var lastReportTime: CFAbsoluteTime = 0
+    private var lastSpeedSampleTime: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
+    private var lastSpeedSampleBytes: Int64 = 0
+    private var emaBytesPerSecond: Double = 0
+
+    init(totalCount: Int) {
+        self.totalCount = max(totalCount, 1)
+    }
+
+    func update(index: Int, fraction: Double, bytesDownloaded: Int64) -> Snapshot? {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        inFlightFractions[index] = min(max(fraction, 0), 1)
+        if bytesDownloaded > (inFlightBytes[index] ?? 0) {
+            inFlightBytes[index] = bytesDownloaded
+        }
+        guard now - lastReportTime >= 0.18 else {
+            lock.unlock()
+            return nil
+        }
+        lastReportTime = now
+        let snap = buildSnapshotLocked(now: now)
+        lock.unlock()
+        return snap
+    }
+
+    func markCompleted(index: Int) -> Snapshot {
+        let now = CFAbsoluteTimeGetCurrent()
+        lock.lock()
+        if let finalBytes = inFlightBytes.removeValue(forKey: index) {
+            completedBytes += finalBytes
+        }
+        inFlightFractions.removeValue(forKey: index)
+        completedCount = min(completedCount + 1, totalCount)
+        lastReportTime = now
+        let snap = buildSnapshotLocked(now: now)
+        lock.unlock()
+        return snap
+    }
+
+    private func buildSnapshotLocked(now: CFAbsoluteTime) -> Snapshot {
+        let totalBytesNow = completedBytes + inFlightBytes.values.reduce(0, +)
+        let dt = now - lastSpeedSampleTime
+        if dt >= 0.45 {
+            let delta = max(0, totalBytesNow - lastSpeedSampleBytes)
+            let instant = Double(delta) / dt
+            emaBytesPerSecond = emaBytesPerSecond > 0 ? (emaBytesPerSecond * 0.65 + instant * 0.35) : instant
+            lastSpeedSampleTime = now
+            lastSpeedSampleBytes = totalBytesNow
+        }
+
+        let sumInFlight = inFlightFractions.values.reduce(0, +)
+        let overall = min(max((Double(completedCount) + sumInFlight) / Double(totalCount), 0), 1)
+        let pct = Int((overall * 100.0).rounded())
+        let shownIndex = min(completedCount + max(1, inFlightFractions.count), totalCount)
+        let speedMB = emaBytesPerSecond / (1024.0 * 1024.0)
+        let speedSuffix = speedMB >= 0.2 ? String(format: " · %.1f MB/s", speedMB) : ""
+        let label = "快取離線中 (\(shownIndex)/\(totalCount)) · \(pct)%\(speedSuffix)"
+        return Snapshot(fraction: overall, formattedLabel: label)
     }
 }
 
@@ -580,6 +704,14 @@ actor RemoteMediaCache {
         serversByID = Dictionary(servers.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
     }
 
+    func preferredOfflineConcurrency(for serverID: UUID?) -> Int {
+        guard let serverID, let server = serversByID[serverID] else { return 2 }
+        switch server.protocolType {
+        case .webdav: return 3
+        case .ftp: return 1
+        }
+    }
+
     func updateMaxCacheBytes(_ bytes: Int64) {
         maxCacheBytes = max(500_000_000, bytes)
         evictMediaCacheIfNeeded(protecting: [])
@@ -624,6 +756,20 @@ actor RemoteMediaCache {
         }
         pinnedWorkFiles[workID] = fileNames
         savePinnedMap()
+    }
+
+    func appendPinnedFile(workID: String, fileName: String) {
+        let fm = FileManager.default
+        let src = Self.mediaCacheDirectory.appendingPathComponent(fileName)
+        let dst = Self.offlineMediaDirectory.appendingPathComponent(fileName)
+        if fm.fileExists(atPath: src.path) && !fm.fileExists(atPath: dst.path) {
+            try? fm.moveItem(at: src, to: dst)
+        }
+        var existing = pinnedWorkFiles[workID] ?? []
+        if existing.insert(fileName).inserted {
+            pinnedWorkFiles[workID] = existing
+            savePinnedMap()
+        }
     }
 
     func unpinAndRemoveWork(workID: String) {

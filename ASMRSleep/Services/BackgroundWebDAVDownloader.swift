@@ -38,6 +38,9 @@ final class BackgroundWebDAVDownloader: NSObject, URLSessionDownloadDelegate, @u
         cfg.isDiscretionary = false
         cfg.sessionSendsLaunchEvents = true
         cfg.allowsCellularAccess = true
+        cfg.allowsConstrainedNetworkAccess = true
+        cfg.allowsExpensiveNetworkAccess = true
+        cfg.httpMaximumConnectionsPerHost = 6
         cfg.shouldUseExtendedBackgroundIdleMode = true
         cfg.timeoutIntervalForRequest = 60
         cfg.timeoutIntervalForResource = 60 * 60
@@ -83,6 +86,7 @@ final class BackgroundWebDAVDownloader: NSObject, URLSessionDownloadDelegate, @u
         try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
                 let task = self.backgroundSession.downloadTask(with: request)
+                task.priority = URLSessionTask.highPriority
 
                 self.lock.lock()
                 if entry.finished {
