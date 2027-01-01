@@ -52,6 +52,7 @@ final class WebDAVClient: NSObject, @unchecked Sendable {
 
         var request = URLRequest(url: url)
         request.httpMethod = "PROPFIND"
+        request.timeoutInterval = 8
         request.setValue("1", forHTTPHeaderField: "Depth")
         request.setValue("application/xml; charset=utf-8", forHTTPHeaderField: "Content-Type")
         applyAuthHeader(to: &request)

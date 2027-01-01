@@ -689,14 +689,39 @@ final class AudioVideoSyncEngine: ObservableObject {
                         )
                     } catch {
                         guard self.loadGeneration == generation else { return }
-                        self.isLoadingMedia = false
-                        self.isSwitchingAudioFormat = false
-                        self.remoteLoadingStatus = nil
-                        self.remoteLoadingProgress = nil
-                        if case RemoteClientError.cancelled = error { return }
-                        if error is CancellationError { return }
-                        self.lastPlaybackError = "無法載入遠端音軌：\(error.localizedDescription)"
-                        return
+                        if case RemoteClientError.cancelled = error {
+                            self.isLoadingMedia = false
+                            self.isSwitchingAudioFormat = false
+                            self.remoteLoadingStatus = nil
+                            self.remoteLoadingProgress = nil
+                            return
+                        }
+                        if error is CancellationError {
+                            self.isLoadingMedia = false
+                            self.isSwitchingAudioFormat = false
+                            self.remoteLoadingStatus = nil
+                            self.remoteLoadingProgress = nil
+                            return
+                        }
+                        // Offline resilience: if preferred quality isn't cached while Wi-Fi is off,
+                        // automatically fall back to ANY locally cached audio variant of this track!
+                        if let fallback = AudioSourceType.allCases.compactMap({ variant -> (AudioSourceType, URL)? in
+                            guard let candidateURL = track.audioURLs[variant],
+                                  let localHit = RemoteMediaCache.cachedMediaFileURLSync(for: candidateURL) else {
+                                return nil
+                            }
+                            return (variant, localHit)
+                        }).first {
+                            self.activeAudioSource = fallback.0
+                            localAudioURL = fallback.1
+                        } else {
+                            self.isLoadingMedia = false
+                            self.isSwitchingAudioFormat = false
+                            self.remoteLoadingStatus = nil
+                            self.remoteLoadingProgress = nil
+                            self.lastPlaybackError = "無法載入遠端音軌（請確認已連上 Wi-Fi，或先為此作品點擊「快取離線」）：\(error.localizedDescription)"
+                            return
+                        }
                     }
                 }
             } else {

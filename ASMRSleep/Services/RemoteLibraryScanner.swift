@@ -111,7 +111,7 @@ enum RemoteLibraryScanner {
             webdavClient?.close()
         }
 
-        func list(_ path: String) async throws -> [RemoteDirectoryEntry] {
+        func list(_ path: String, isRoot: Bool = false) async throws -> [RemoteDirectoryEntry] {
             let normalized = RemoteURLHelper.normalizeRemotePath(path)
             if let cached = listingCache[normalized] {
                 return cached
@@ -119,12 +119,32 @@ enum RemoteLibraryScanner {
             try Task.checkCancellation()
 
             let raw: [RemoteDirectoryEntry]
-            if let ftp = ftpSession {
-                raw = (try? await ftp.listDirectory(path: normalized)) ?? []
-            } else if let dav = webdavClient {
-                raw = (try? await dav.listDirectory(path: normalized)) ?? []
-            } else {
-                raw = []
+            do {
+                if let ftp = ftpSession {
+                    raw = try await ftp.listDirectory(path: normalized)
+                } else if let dav = webdavClient {
+                    raw = try await dav.listDirectory(path: normalized)
+                } else {
+                    raw = []
+                }
+            } catch {
+                // CRITICAL: Root directory failures or any network / timeout / auth / cancellation error MUST propagate!
+                // Swallowing network errors as `[]` makes WebDAV look like "0 works on server" when Wi-Fi disconnects
+                // and wipes the locally cached catalog.
+                if isRoot || error is CancellationError {
+                    throw error
+                }
+                if let remoteErr = error as? RemoteClientError {
+                    switch remoteErr {
+                    case .connectionFailed, .timeout, .authenticationFailed, .cancelled, .invalidConfiguration:
+                        throw remoteErr
+                    case .serverError:
+                        // Single unreadable subfolder (e.g. 403/404): skip just that subfolder
+                        raw = []
+                    }
+                } else {
+                    throw error
+                }
             }
 
             let cleaned = RemoteLibraryScanner.filterAndSort(raw)
@@ -155,7 +175,7 @@ enum RemoteLibraryScanner {
         maxDepth: Int
     ) async throws -> [String] {
         guard depth <= maxDepth else { return [] }
-        let entries = try await session.list(directoryPath)
+        let entries = try await session.list(directoryPath, isRoot: depth == 0)
         let subdirs = entries.filter { $0.isDirectory }
         let files = entries.filter { !$0.isDirectory }
 

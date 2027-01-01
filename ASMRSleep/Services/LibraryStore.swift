@@ -740,9 +740,15 @@ final class LibraryStore: ObservableObject {
                     existingDateMap: workDateMap,
                     existingDurations: remoteTrackDurations
                 ) {
-                    remoteCatalogByServerID[server.id.uuidString] = found
-                    saveRemoteCatalogCache()
-                    rebuildWorksListFromCurrentSources()
+                    let serverKey = server.id.uuidString
+                    let hadPrevious = !(remoteCatalogByServerID[serverKey]?.isEmpty ?? true)
+                    // Belt-and-suspenders guard: during automatic background rescan, never silently wipe
+                    // a previously populated catalog with an empty scan (e.g. temporarily unmounted drive).
+                    if !found.isEmpty || !hadPrevious {
+                        remoteCatalogByServerID[serverKey] = found
+                        saveRemoteCatalogCache()
+                        rebuildWorksListFromCurrentSources()
+                    }
                 }
             }
         }
@@ -763,6 +769,21 @@ final class LibraryStore: ObservableObject {
                 seenWorkIDs.insert(work.id)
                 allDiscoveredWorks.append(work)
             }
+        }
+
+        // Unbreakable offline guarantee: any work explicitly pinned offline in Application Support
+        // always stays available in the library even if Wi-Fi is off or the server catalog was temporarily cleared.
+        let offlinePinnedSnapshot = OfflinePinnedCatalogStore.loadAll()
+        let pinnedIDs = RemoteCacheObserver.shared.pinnedWorkIDs
+        let worksToMirror = allDiscoveredWorks.filter { work in
+            work.isRemote && (pinnedIDs.contains(work.id) || offlinePinnedSnapshot[work.id] != nil)
+        }
+        if !worksToMirror.isEmpty {
+            OfflinePinnedCatalogStore.saveWorks(worksToMirror)
+        }
+        for work in offlinePinnedSnapshot.values where !seenWorkIDs.contains(work.id) {
+            seenWorkIDs.insert(work.id)
+            allDiscoveredWorks.append(work)
         }
 
         var updatedMap = workDateMap

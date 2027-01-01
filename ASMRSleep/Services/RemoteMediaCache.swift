@@ -190,6 +190,7 @@ final class RemoteCacheObserver: ObservableObject {
     func clearAllMediaAndAlacCache() async {
         cancelOfflineWorkDownload()
         cachedOfflineStatusByWorkID.removeAll()
+        OfflinePinnedCatalogStore.clearAll()
         await RemoteMediaCache.shared.clearAllMediaCache()
         await LosslessAlacCache.shared.clearAll()
         await refreshStats()
@@ -197,6 +198,7 @@ final class RemoteCacheObserver: ObservableObject {
 
     func removeOfflinePin(for workID: String) async {
         cachedOfflineStatusByWorkID[workID] = .notCached
+        OfflinePinnedCatalogStore.removeWork(workID: workID)
         await RemoteMediaCache.shared.unpinAndRemoveWork(workID: workID)
         await refreshStats()
     }
@@ -275,12 +277,13 @@ final class RemoteCacheObserver: ObservableObject {
                 let isImage = FilenameParser.imageExtensions.contains(ext)
 
                 if isImage {
-                    _ = await RemoteMediaCache.shared.resolveCoverFileURL(for: url)
+                    _ = await RemoteMediaCache.shared.resolveCoverFileURL(for: url, persistOffline: true)
                 } else {
-                    // Instant skip if already cached on disk!
+                    // Instant skip if already cached on disk (and promote to persistent offline directory)!
                     if let existingLocal = RemoteMediaCache.cachedMediaFileURLSync(for: url) {
                         cachedFileNames.insert(existingLocal.lastPathComponent)
                         await RemoteMediaCache.shared.markWorkPinned(workID: workID, fileNames: cachedFileNames)
+                        OfflinePinnedCatalogStore.saveWork(work)
                     } else {
                         var downloadedSuccessfully = false
                         for attempt in 0..<2 {
@@ -292,6 +295,7 @@ final class RemoteCacheObserver: ObservableObject {
                                     protectedURLs: allProtected,
                                     skipAutoEviction: true,
                                     useBackgroundSession: true,
+                                    persistOffline: true,
                                     onProgress: { prog in
                                         let fileFrac = prog.fraction ?? 0
                                         let overall = (Double(baseIndex) + fileFrac) / Double(totalCount)
@@ -305,6 +309,7 @@ final class RemoteCacheObserver: ObservableObject {
                                 )
                                 cachedFileNames.insert(localURL.lastPathComponent)
                                 await RemoteMediaCache.shared.markWorkPinned(workID: workID, fileNames: cachedFileNames)
+                                OfflinePinnedCatalogStore.saveWork(work)
                                 downloadedSuccessfully = true
                                 break
                             } catch {
@@ -359,10 +364,102 @@ final class RemoteCacheObserver: ObservableObject {
     }
 }
 
+/// Persists full `WorkItem` snapshots of explicitly offline-pinned remote works in Application Support
+/// so offline works NEVER disappear even when Wi-Fi disconnects or server settings change.
+enum OfflinePinnedCatalogStore {
+    private static let lock = NSLock()
+    private static let ioQueue = DispatchQueue(label: "com.asmrsleep.offlineCatalogIO", qos: .utility)
+    private static var memoryCache: [String: WorkItem]?
+
+    private static var catalogFileURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        if !FileManager.default.fileExists(atPath: appSupport.path) {
+            try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
+        }
+        return appSupport.appendingPathComponent("ASMR_OfflinePinnedCatalog.json")
+    }
+
+    private static func loadLocked() -> [String: WorkItem] {
+        if let existing = memoryCache {
+            return existing
+        }
+        if let data = try? Data(contentsOf: catalogFileURL),
+           let decoded = try? JSONDecoder().decode([String: WorkItem].self, from: data) {
+            memoryCache = decoded
+            return decoded
+        }
+        memoryCache = [:]
+        return [:]
+    }
+
+    private static func persistAsync(_ snapshot: [String: WorkItem]) {
+        let dest = catalogFileURL
+        ioQueue.async {
+            if let encoded = try? JSONEncoder().encode(snapshot) {
+                try? encoded.write(to: dest, options: .atomic)
+            }
+        }
+    }
+
+    static func loadAll() -> [String: WorkItem] {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadLocked()
+    }
+
+    static func saveWork(_ work: WorkItem) {
+        saveWorks([work])
+    }
+
+    static func saveWorks(_ works: [WorkItem]) {
+        guard !works.isEmpty else { return }
+        lock.lock()
+        var map = loadLocked()
+        var changed = false
+        for w in works {
+            if map[w.id] != w {
+                map[w.id] = w
+                changed = true
+            }
+        }
+        if changed {
+            memoryCache = map
+        }
+        lock.unlock()
+        if changed {
+            persistAsync(map)
+        }
+    }
+
+    static func removeWork(workID: String) {
+        lock.lock()
+        var map = loadLocked()
+        let removed = map.removeValue(forKey: workID) != nil
+        if removed {
+            memoryCache = map
+        }
+        lock.unlock()
+        if removed {
+            persistAsync(map)
+        }
+    }
+
+    static func clearAll() {
+        lock.lock()
+        memoryCache = [:]
+        lock.unlock()
+        let dest = catalogFileURL
+        ioQueue.async {
+            try? FileManager.default.removeItem(at: dest)
+        }
+    }
+}
+
 /// Thread-safe actor managing:
-/// 1. Fast local Cover thumbnail cache (`Caches/RemoteCoverCache/`, max 2 concurrent FTP logins so ASUS routers never hit connection limits)
-/// 2. Bounded rolling LRU Media cache (`Caches/RemoteMediaCache/`, default 3 GB cap, never fills iPhone storage!)
-/// 3. Deduplicated in-flight downloads, instant foreground cancellation, and gentle single-track background prefetch.
+/// 1. Persistent offline storage (`Application Support/ASMR_OfflineMedia/` & `ASMR_OfflineCovers/`, excluded from iCloud backup so iOS never purges pinned works!)
+/// 2. Fast local Cover thumbnail cache (`Caches/RemoteCoverCache/`, max 2 concurrent connections)
+/// 3. Bounded rolling LRU Media cache (`Caches/RemoteMediaCache/`, default 3 GB cap, never fills iPhone storage!)
+/// 4. Deduplicated in-flight downloads, instant foreground cancellation, and gentle single-track background prefetch.
 actor RemoteMediaCache {
     static let shared = RemoteMediaCache()
 
@@ -390,10 +487,45 @@ actor RemoteMediaCache {
                 map[k] = Set(v)
             }
             self.pinnedWorkFiles = map
+            // Promote any legacy pinned files from Caches/ into persistent Application Support/ASMR_OfflineMedia/
+            let fm = FileManager.default
+            let oldDir = Self.mediaCacheDirectory
+            let persistentDir = Self.offlineMediaDirectory
+            for files in map.values {
+                for name in files {
+                    let src = oldDir.appendingPathComponent(name)
+                    let dst = persistentDir.appendingPathComponent(name)
+                    if fm.fileExists(atPath: src.path) && !fm.fileExists(atPath: dst.path) {
+                        try? fm.moveItem(at: src, to: dst)
+                    }
+                }
+            }
         }
     }
 
     // MARK: - Directories & Deterministic Cache Keys
+
+    private nonisolated static func ensurePersistentDirectory(named folderName: String) -> URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        var dir = appSupport.appendingPathComponent(folderName, isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        var resourceValues = URLResourceValues()
+        resourceValues.isExcludedFromBackup = true
+        try? dir.setResourceValues(resourceValues)
+        return dir
+    }
+
+    /// Persistent offline storage for explicitly cached works (immune to iOS `Library/Caches/` purging & excluded from iCloud backup).
+    nonisolated static var offlineMediaDirectory: URL {
+        ensurePersistentDirectory(named: "ASMR_OfflineMedia")
+    }
+
+    /// Persistent offline cover storage for explicitly cached works.
+    nonisolated static var offlineCoverDirectory: URL {
+        ensurePersistentDirectory(named: "ASMR_OfflineCovers")
+    }
 
     nonisolated static var coverCacheDirectory: URL {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -422,14 +554,24 @@ actor RemoteMediaCache {
 
     nonisolated static func cachedCoverFileURLSync(for remoteURL: URL) -> URL? {
         guard remoteURL.isRemoteASMRURL else { return remoteURL }
-        let fileURL = coverCacheDirectory.appendingPathComponent(hashedFileName(for: remoteURL))
-        return FileManager.default.fileExists(atPath: fileURL.path) ? fileURL : nil
+        let name = hashedFileName(for: remoteURL)
+        let offlineURL = offlineCoverDirectory.appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: offlineURL.path) {
+            return offlineURL
+        }
+        let cacheURL = coverCacheDirectory.appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: cacheURL.path) ? cacheURL : nil
     }
 
     nonisolated static func cachedMediaFileURLSync(for remoteURL: URL) -> URL? {
         guard remoteURL.isRemoteASMRURL else { return remoteURL }
-        let fileURL = mediaCacheDirectory.appendingPathComponent(hashedFileName(for: remoteURL))
-        return FileManager.default.fileExists(atPath: fileURL.path) ? fileURL : nil
+        let name = hashedFileName(for: remoteURL)
+        let offlineURL = offlineMediaDirectory.appendingPathComponent(name)
+        if FileManager.default.fileExists(atPath: offlineURL.path) {
+            return offlineURL
+        }
+        let cacheURL = mediaCacheDirectory.appendingPathComponent(name)
+        return FileManager.default.fileExists(atPath: cacheURL.path) ? cacheURL : nil
     }
 
     // MARK: - Server Registry & Config
@@ -444,11 +586,15 @@ actor RemoteMediaCache {
     }
 
     func currentValidPinnedMap() -> [String: Set<String>] {
-        let dir = Self.mediaCacheDirectory
+        let offlineDir = Self.offlineMediaDirectory
+        let cacheDir = Self.mediaCacheDirectory
         let fm = FileManager.default
         var valid: [String: Set<String>] = [:]
         for (workID, files) in pinnedWorkFiles {
-            let existing = files.filter { fm.fileExists(atPath: dir.appendingPathComponent($0).path) }
+            let existing = files.filter {
+                fm.fileExists(atPath: offlineDir.appendingPathComponent($0).path) ||
+                fm.fileExists(atPath: cacheDir.appendingPathComponent($0).path)
+            }
             if !existing.isEmpty {
                 valid[workID] = existing
             }
@@ -466,6 +612,16 @@ actor RemoteMediaCache {
 
     func markWorkPinned(workID: String, fileNames: Set<String>) {
         guard !fileNames.isEmpty else { return }
+        let fm = FileManager.default
+        let cacheDir = Self.mediaCacheDirectory
+        let offlineDir = Self.offlineMediaDirectory
+        for name in fileNames {
+            let src = cacheDir.appendingPathComponent(name)
+            let dst = offlineDir.appendingPathComponent(name)
+            if fm.fileExists(atPath: src.path) && !fm.fileExists(atPath: dst.path) {
+                try? fm.moveItem(at: src, to: dst)
+            }
+        }
         pinnedWorkFiles[workID] = fileNames
         savePinnedMap()
     }
@@ -473,27 +629,47 @@ actor RemoteMediaCache {
     func unpinAndRemoveWork(workID: String) {
         if let files = pinnedWorkFiles.removeValue(forKey: workID) {
             savePinnedMap()
-            let dir = Self.mediaCacheDirectory
+            let offlineDir = Self.offlineMediaDirectory
+            let cacheDir = Self.mediaCacheDirectory
             let fm = FileManager.default
             for f in files {
-                try? fm.removeItem(at: dir.appendingPathComponent(f))
+                try? fm.removeItem(at: offlineDir.appendingPathComponent(f))
+                try? fm.removeItem(at: cacheDir.appendingPathComponent(f))
             }
         }
     }
 
     // MARK: - Cover Thumbnail Resolution (Throttled to Max 2 Concurrent Connections)
 
-    func resolveCoverFileURL(for remoteURL: URL) async -> URL? {
+    func resolveCoverFileURL(for remoteURL: URL, persistOffline: Bool = false) async -> URL? {
         guard remoteURL.isRemoteASMRURL else { return remoteURL }
 
-        let destination = Self.coverCacheDirectory.appendingPathComponent(Self.hashedFileName(for: remoteURL))
-        if FileManager.default.fileExists(atPath: destination.path) {
-            return destination
+        let fileName = Self.hashedFileName(for: remoteURL)
+        let offlineDest = Self.offlineCoverDirectory.appendingPathComponent(fileName)
+        let cacheDest = Self.coverCacheDirectory.appendingPathComponent(fileName)
+
+        if FileManager.default.fileExists(atPath: offlineDest.path) {
+            return offlineDest
+        }
+        if FileManager.default.fileExists(atPath: cacheDest.path) {
+            if persistOffline {
+                try? FileManager.default.copyItem(at: cacheDest, to: offlineDest)
+                if FileManager.default.fileExists(atPath: offlineDest.path) {
+                    return offlineDest
+                }
+            }
+            return cacheDest
         }
 
+        let destination = persistOffline ? offlineDest : cacheDest
         let key = remoteURL.absoluteString
         if let existing = activeCoverTasks[key] {
-            return await existing.value
+            let resolved = await existing.value
+            if persistOffline, let resolved, resolved != offlineDest, !FileManager.default.fileExists(atPath: offlineDest.path) {
+                try? FileManager.default.copyItem(at: resolved, to: offlineDest)
+                return FileManager.default.fileExists(atPath: offlineDest.path) ? offlineDest : resolved
+            }
+            return resolved
         }
 
         guard let serverID = remoteURL.remoteASMRServerID,
@@ -532,7 +708,7 @@ actor RemoteMediaCache {
         activeCoverTasks[key] = task
         let result = await task.value
         activeCoverTasks.removeValue(forKey: key)
-        if result != nil {
+        if result != nil && !persistOffline {
             evictCoverCacheIfNeeded(maxBytes: 180_000_000)
         }
         return result
@@ -564,15 +740,32 @@ actor RemoteMediaCache {
         protectedURLs: [URL] = [],
         skipAutoEviction: Bool = false,
         useBackgroundSession: Bool = false,
+        persistOffline: Bool = false,
         onProgress: (@Sendable (RemoteDownloadProgress) -> Void)? = nil
     ) async throws -> URL {
         guard remoteURL.isRemoteASMRURL else { return remoteURL }
 
-        let destination = Self.mediaCacheDirectory.appendingPathComponent(Self.hashedFileName(for: remoteURL))
-        if FileManager.default.fileExists(atPath: destination.path) {
-            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: destination.path)
-            return destination
+        let fileName = Self.hashedFileName(for: remoteURL)
+        let offlineDest = Self.offlineMediaDirectory.appendingPathComponent(fileName)
+        let cacheDest = Self.mediaCacheDirectory.appendingPathComponent(fileName)
+
+        if FileManager.default.fileExists(atPath: offlineDest.path) {
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: offlineDest.path)
+            return offlineDest
         }
+        if FileManager.default.fileExists(atPath: cacheDest.path) {
+            if persistOffline {
+                try? FileManager.default.moveItem(at: cacheDest, to: offlineDest)
+                if FileManager.default.fileExists(atPath: offlineDest.path) {
+                    try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: offlineDest.path)
+                    return offlineDest
+                }
+            }
+            try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: cacheDest.path)
+            return cacheDest
+        }
+
+        let destination = persistOffline ? offlineDest : cacheDest
 
         // Pause background prefetch so active foreground track gets 100% of router Wi-Fi bandwidth!
         activePrefetchTask?.cancel()
@@ -675,8 +868,8 @@ actor RemoteMediaCache {
 
     private func prefetchSingle(url: URL, protecting protectedNames: Set<String>) async {
         guard url.isRemoteASMRURL else { return }
+        if Self.cachedMediaFileURLSync(for: url) != nil { return }
         let destination = Self.mediaCacheDirectory.appendingPathComponent(Self.hashedFileName(for: url))
-        if FileManager.default.fileExists(atPath: destination.path) { return }
         guard activeMediaTasks[url.absoluteString] == nil else { return }
 
         guard let serverID = url.remoteASMRServerID,
@@ -785,11 +978,11 @@ actor RemoteMediaCache {
     // MARK: - Cache Accounting & Rolling LRU Eviction
 
     func currentMediaCacheBytes() -> Int64 {
-        directorySize(Self.mediaCacheDirectory)
+        directorySize(Self.offlineMediaDirectory) + directorySize(Self.mediaCacheDirectory)
     }
 
     func currentCoverCacheBytes() -> Int64 {
-        directorySize(Self.coverCacheDirectory)
+        directorySize(Self.offlineCoverDirectory) + directorySize(Self.coverCacheDirectory)
     }
 
     func clearAllMediaCache() {
@@ -802,9 +995,11 @@ actor RemoteMediaCache {
         savePinnedMap()
 
         let fm = FileManager.default
-        if let urls = try? fm.contentsOfDirectory(at: Self.mediaCacheDirectory, includingPropertiesForKeys: nil) {
-            for u in urls {
-                try? fm.removeItem(at: u)
+        for dir in [Self.offlineMediaDirectory, Self.mediaCacheDirectory, Self.offlineCoverDirectory] {
+            if let urls = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for u in urls {
+                    try? fm.removeItem(at: u)
+                }
             }
         }
     }
