@@ -160,6 +160,10 @@ struct TrackItem: Identifiable, Hashable, Codable {
         !subtitles.isEmpty
     }
 
+    var isBonusSection: Bool {
+        !(sectionName ?? "").trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     func resolvedAudio(preferred: AudioSourceType) -> (source: AudioSourceType, url: URL)? {
         if let url = audioURLs[preferred] {
             return (preferred, url)
@@ -222,6 +226,30 @@ struct WorkItem: Identifiable, Hashable, Codable {
 
     var totalDuration: TimeInterval {
         tracks.reduce(0) { $0 + $1.duration }
+    }
+
+    var mainTracks: [TrackItem] {
+        tracks.filter { !$0.isBonusSection }
+    }
+
+    var bonusTracks: [TrackItem] {
+        tracks.filter { $0.isBonusSection }
+    }
+
+    var hasBonusTracks: Bool {
+        tracks.contains { $0.isBonusSection }
+    }
+
+    var bonusSectionDisplayName: String {
+        var seen = Set<String>()
+        var names: [String] = []
+        for trk in tracks where trk.isBonusSection {
+            let name = (trk.sectionName ?? "附錄").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !name.isEmpty && seen.insert(name).inserted {
+                names.append(name)
+            }
+        }
+        return names.isEmpty ? "附錄" : names.joined(separator: " / ")
     }
 }
 

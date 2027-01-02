@@ -502,57 +502,12 @@ struct WorkDetailView: View {
                     Text("「\(liveWork.title)」")
                 }
         )
-        .background(
-            Color.clear
-                .confirmationDialog(offlineCacheDialogTitle, isPresented: $showOfflineCacheDialog, titleVisibility: .visible) {
-                    let status = cacheObserver.cachedOfflineStatus(for: liveWork.id)
-                    if status == .notCached {
-                        Button("快取音軌與字幕（省空間）") {
-                            cacheObserver.startOfflineDownload(
-                                for: liveWork,
-                                preferredAudio: engine.preferredAudioSource,
-                                includeVideos: false
-                            )
-                        }
-                        if liveWork.hasAnyVideo {
-                            Button("快取音軌＋字幕影片（完整離線）") {
-                                cacheObserver.startOfflineDownload(
-                                    for: liveWork,
-                                    preferredAudio: engine.preferredAudioSource,
-                                    includeVideos: true
-                                )
-                            }
-                        }
-                    } else if status == .cachedAudioOnly && liveWork.hasAnyVideo {
-                        Button("補快取字幕影片（升級為完整離線）") {
-                            cacheObserver.startOfflineDownload(
-                                for: liveWork,
-                                preferredAudio: engine.preferredAudioSource,
-                                includeVideos: true
-                            )
-                        }
-                    }
-
-                    if status.isCached {
-                        Button("清除此作品離線快取", role: .destructive) {
-                            Task {
-                                await cacheObserver.removeOfflinePin(for: liveWork.id)
-                            }
-                        }
-                    }
-                    Button("取消", role: .cancel) {}
-                } message: {
-                    let status = cacheObserver.cachedOfflineStatus(for: liveWork.id)
-                    switch status {
-                    case .notCached:
-                        Text("快取後可於離線狀態收聽，且不會被自動快取清理移除。")
-                    case .cachedAudioOnly:
-                        Text("此作品的音軌已完成離線快取，無需重複快取。")
-                    case .cachedComplete:
-                        Text("此作品已完整離線快取，無需重複快取。")
-                    }
-                }
-        )
+        .sheet(isPresented: $showOfflineCacheDialog) {
+            OfflineCacheOptionsSheet(
+                work: liveWork,
+                preferredAudio: engine.preferredAudioSource
+            )
+        }
         .sheet(isPresented: $showPhotoLibraryPicker) {
             PhotoLibraryImagePicker { image in
                 applySelectedCoverImage(image)
@@ -609,51 +564,53 @@ struct WorkDetailView: View {
         }
     }
 
-    private var offlineCacheDialogTitle: String {
-        let status = cacheObserver.cachedOfflineStatus(for: liveWork.id)
-        switch status {
-        case .notCached: return "離線快取此作品"
-        case .cachedAudioOnly: return "已離線快取（音軌）"
-        case .cachedComplete: return "已完整離線快取"
-        }
-    }
-
     @ViewBuilder
     private var remoteOfflineStatusPill: some View {
         let isDownloadingThis = (cacheObserver.downloadingWorkID == liveWork.id)
-        let status = cacheObserver.cachedOfflineStatus(for: liveWork.id)
+        let state = cacheObserver.cachedOfflineState(for: liveWork.id)
 
         if isDownloadingThis {
             HStack(spacing: 8) {
-                ProgressView(value: cacheObserver.downloadingWorkProgress)
-                    .tint(.white)
-                    .frame(width: 72)
-                Text(cacheObserver.downloadingWorkStatus ?? "快取中…")
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(.white)
+                Button {
+                    showOfflineCacheDialog = true
+                } label: {
+                    HStack(spacing: 8) {
+                        ProgressView(value: cacheObserver.downloadingWorkProgress)
+                            .tint(.white)
+                            .frame(width: 68)
+                        Text(cacheObserver.downloadingWorkStatus ?? "快取中…")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white)
+                    }
+                }
+                .buttonStyle(.plain)
+
                 Button {
                     cacheObserver.cancelOfflineWorkDownload()
+                    cacheObserver.refreshOfflineStatus(for: liveWork, preferredAudio: engine.preferredAudioSource)
                 } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.caption)
-                        .foregroundStyle(.white.opacity(0.8))
+                        .foregroundStyle(.white.opacity(0.85))
                 }
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 6)
-            .background(.black.opacity(0.35), in: Capsule())
+            .background(.black.opacity(0.38), in: Capsule())
         } else {
             Button {
                 showOfflineCacheDialog = true
             } label: {
                 HStack(spacing: 5) {
-                    Image(systemName: status.isCached ? "checkmark.circle.fill" : "wifi")
+                    Image(systemName: state.isCached ? "checkmark.circle.fill" : (state.hasAnyCachedFiles ? "arrow.down.circle" : "wifi"))
                         .font(.caption2.weight(.bold))
-                        .foregroundStyle(status.isCached ? Color(red: 0.35, green: 0.90, blue: 0.58) : .white.opacity(0.85))
-                    Text(status == .cachedComplete
-                         ? "已完整離線快取"
-                         : (status == .cachedAudioOnly ? "已離線快取（音軌）" : "遠端伺服器 · 點擊快取離線"))
+                        .foregroundStyle(
+                            state.isCached
+                            ? Color(red: 0.35, green: 0.90, blue: 0.58)
+                            : (state.hasAnyCachedFiles ? Color.orange : .white.opacity(0.85))
+                        )
+                    Text(state.pillLabel)
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(.white.opacity(0.88))
                 }
@@ -1016,5 +973,210 @@ struct AddWorkToPlaylistSheet: View {
         guard !trimmed.isEmpty else { return }
         library.createPlaylist(name: trimmed, initialWorkID: workID)
         newName = ""
+    }
+}
+
+/// Interactive Offline Cache Options Sheet:
+/// - Toggle whether to include Bonus / 附錄 / 特典 tracks (`includeBonus`) and Subtitle Videos (`includeVideos`)
+/// - Stop active download OR clear ALL cached files of this work at any time (even if currently downloading or only partially cached!)
+private struct OfflineCacheOptionsSheet: View {
+    let work: WorkItem
+    let preferredAudio: AudioSourceType
+
+    @ObservedObject private var cacheObserver = RemoteCacheObserver.shared
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var includeBonus: Bool = false
+    @State private var includeVideos: Bool = false
+    @State private var isClearing: Bool = false
+
+    private var state: OfflineWorkCacheState {
+        cacheObserver.cachedOfflineState(for: work.id)
+    }
+
+    private var isDownloadingThis: Bool {
+        cacheObserver.downloadingWorkID == work.id
+    }
+
+    private var mainCount: Int {
+        work.mainTracks.count
+    }
+
+    private var bonusCount: Int {
+        work.bonusTracks.count
+    }
+
+    private var targetVideoCount: Int {
+        let tracks = (includeBonus || work.mainTracks.isEmpty) ? work.tracks : work.mainTracks
+        return tracks.reduce(0) { $0 + $1.videoVariants.count }
+    }
+
+    private var selectionAlreadyCached: Bool {
+        state.isSelectionAlreadyCached(includeBonus: includeBonus, includeVideos: includeVideos)
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if isDownloadingThis {
+                    Section("正在快取離線") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            ProgressView(value: cacheObserver.downloadingWorkProgress)
+                            Text(cacheObserver.downloadingWorkStatus ?? "快取中…")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        .padding(.vertical, 4)
+
+                        Button {
+                            cacheObserver.cancelOfflineWorkDownload()
+                            cacheObserver.refreshOfflineStatus(for: work, preferredAudio: preferredAudio)
+                        } label: {
+                            Label("停止快取（保留已下載部分）", systemImage: "stop.circle")
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                } else {
+                    Section {
+                        if mainCount > 0 {
+                            HStack {
+                                Label("本篇音軌與字幕（\(mainCount) 軌）", systemImage: "waveform")
+                                Spacer()
+                                if state.mainAudioCached {
+                                    Label("已快取", systemImage: "checkmark.circle.fill")
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundStyle(Color(red: 0.35, green: 0.90, blue: 0.58))
+                                } else {
+                                    Text("必選")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+
+                        if work.hasBonusTracks {
+                            Toggle(isOn: $includeBonus) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("包含「\(work.bonusSectionDisplayName)」（\(bonusCount) 軌）")
+                                    if state.bonusAudioCached {
+                                        Text("已離線快取")
+                                            .font(.caption2)
+                                            .foregroundStyle(Color(red: 0.35, green: 0.90, blue: 0.58))
+                                    } else {
+                                        Text("不勾選可大幅節省手機空間與下載時間")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                            .disabled(mainCount == 0)
+                        }
+
+                        if work.hasAnyVideo {
+                            Toggle(isOn: $includeVideos) {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("包含字幕影片（\(max(targetVideoCount, work.allVideos.count)) 部）")
+                                    if state.mainVideoCached && (!includeBonus || state.bonusVideoCached) {
+                                        Text("已離線快取")
+                                            .font(.caption2)
+                                            .foregroundStyle(Color(red: 0.35, green: 0.90, blue: 0.58))
+                                    } else {
+                                        Text("檔案較大，僅看字幕影片時才需要開啟")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                            }
+                        }
+                    } header: {
+                        Text("選擇要離線快取的內容")
+                    } footer: {
+                        Text("快取完成後存於永久離線區，斷 Wi-Fi 或熄電腦均可照常播放，不會被自動清除。")
+                    }
+
+                    Section {
+                        if selectionAlreadyCached {
+                            HStack {
+                                Spacer()
+                                Label("所選項目均已離線快取", systemImage: "checkmark.circle.fill")
+                                    .font(.body.weight(.semibold))
+                                    .foregroundStyle(Color(red: 0.35, green: 0.90, blue: 0.58))
+                                Spacer()
+                            }
+                        } else {
+                            Button {
+                                cacheObserver.startOfflineDownload(
+                                    for: work,
+                                    preferredAudio: preferredAudio,
+                                    includeVideos: includeVideos,
+                                    includeBonus: mainCount == 0 ? true : includeBonus
+                                )
+                                dismiss()
+                            } label: {
+                                HStack {
+                                    Spacer()
+                                    Label(
+                                        state.hasAnyCachedFiles ? "繼續 / 補快取所選項目" : "開始離線快取",
+                                        systemImage: "arrow.down.circle.fill"
+                                    )
+                                    .font(.body.weight(.semibold))
+                                    Spacer()
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if state.hasAnyCachedFiles || isDownloadingThis {
+                    Section {
+                        Button(role: .destructive) {
+                            isClearing = true
+                            Task {
+                                await cacheObserver.removeAllCache(for: work, preferredAudio: preferredAudio)
+                                isClearing = false
+                                dismiss()
+                            }
+                        } label: {
+                            HStack {
+                                Label(
+                                    isDownloadingThis ? "停止並清除此作品全部快取" : "清除此作品快取",
+                                    systemImage: "trash"
+                                )
+                                Spacer()
+                                if isClearing {
+                                    ProgressView()
+                                        .scaleEffect(0.8)
+                                } else if state.cachedBytes > 0 {
+                                    Text("釋放 \(RemoteCacheObserver.formatBytes(state.cachedBytes))")
+                                        .font(.caption.monospacedDigit())
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .disabled(isClearing)
+                    } footer: {
+                        Text("無論正在快取、快取了一半或已完整快取，都可隨時停止並釋放此作品在手機上的快取空間（不會刪除伺服器原檔）。")
+                    }
+                }
+            }
+            .navigationTitle("離線快取管理")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") {
+                        dismiss()
+                    }
+                }
+            }
+        }
+        .preferredColorScheme(.dark)
+        .onAppear {
+            cacheObserver.refreshOfflineStatus(for: work, preferredAudio: preferredAudio)
+            let s = cacheObserver.cachedOfflineState(for: work.id)
+            includeBonus = (mainCount == 0) || (work.hasBonusTracks && s.bonusAudioCached)
+            includeVideos = work.hasAnyVideo && s.mainVideoCached && (!work.hasBonusTracks || !includeBonus || s.bonusVideoCached)
+        }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 }

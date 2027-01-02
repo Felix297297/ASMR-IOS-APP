@@ -80,10 +80,11 @@ enum FilenameParser {
         }
 
         let explicitPrefixPatterns: [String] = [
-            // track01_Title, Track 01 - Title, Tr_01_Title, Tr-01-Title, Tr 01 プロローグ, Tr 02「...」, Tr.01_..., ch01..., #01...
-            #"^(?:track|tr|chapter|chap|ch|part|disc|ep|no|#|ｔｒａｃｋ|ｔｒ|ｃｈ)[\s　._\-]*([0-9０-９]{1,3})\s*(?:[_\-\.\s　：:、]+|(?=[「『【［\[（\(]|[^\x00-\x7F]))(.+)$"#,
-            // [01] Title, 【01】Title, (01) Title, [Tr 01] Title, 【Tr_01】Title
-            #"^[\[［【\(（]\s*(?:track|tr|ch|ｔｒ)?[\s　._\-]*([0-9０-９]{1,3})\s*[\]］】\)）]\s*[_\-\.\s　：:、]*(.+)$"#
+            // track01_Title, Track 01 - Title, Tr_01_Title, Tr 01 プロローグ, Tr ex01 超スロー..., Tr_EX01_...,
+            // EX01 ..., Bonus01 ..., Omake01 ..., SP01 ..., ch01..., #01...
+            #"^(?:(?:track|tr|chapter|chap|ch|part|disc|ep|no|#|ｔｒａｃｋ|ｔｒ|ｃｈ)[\s　._\-]*(?:(?:ex|extra|bonus|omake|sp|special|ｅｘ|ｓｐ)[\s　._\-]*)?|(?:ex|extra|bonus|omake|sp|special|ｅｘ|ｓｐ)[\s　._\-]*)([0-9０-９]{1,3})\s*(?:[_\-\.\s　：:、]+|(?=[「『【［\[（\(]|[^\x00-\x7F]))(.+)$"#,
+            // [01] Title, 【01】Title, (01) Title, [Tr 01] Title, 【Tr_ex01】Title, [EX01] Title
+            #"^[\[［【\(（]\s*(?:(?:track|tr|ch|ｔｒ)[\s　._\-]*)?(?:(?:ex|extra|bonus|omake|sp|ｅｘ)[\s　._\-]*)?([0-9０-９]{1,3})\s*[\]］】\)）]\s*[_\-\.\s　：:、]*(.+)$"#
         ]
         let bareNumberPatterns: [String] = [
             // 01_Title, 01. Title, 01-Title, 01 Title
@@ -131,8 +132,8 @@ enum FilenameParser {
             )
         }
 
-        // Handle bare numbered files like `track01.mp3` or `chapter01.mp4`
-        if let bareRegex = try? NSRegularExpression(pattern: #"^(?:track|tr|chapter|chap|ch|part)?\s*\.?\s*(\d{1,3})$"#, options: [.caseInsensitive]),
+        // Handle bare numbered files like `track01.mp3`, `Tr ex01.mp3`, or `chapter01.mp4`
+        if let bareRegex = try? NSRegularExpression(pattern: #"^(?:(?:track|tr|chapter|chap|ch|part)[\s._\-]*)?(?:(?:ex|extra|bonus|omake|sp)[\s._\-]*)?\.?\s*(\d{1,3})$"#, options: [.caseInsensitive]),
            let match = bareRegex.firstMatch(in: working, range: NSRange(working.startIndex..., in: working)),
            let numRange = Range(match.range(at: 1), in: working),
            let num = Int(working[numRange]) {

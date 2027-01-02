@@ -32,6 +32,23 @@ actor LosslessAlacCache {
         return cachedURL
     }
 
+    /// Removes any converted ALAC `.m4a` files corresponding to the given local source `.flac` URLs.
+    func removeCachedFiles(for sourceURLs: [URL]) {
+        let fm = FileManager.default
+        for url in sourceURLs where url.pathExtension.lowercased() == "flac" {
+            let key = cacheKey(for: url)
+            if activeBackgroundKey == key {
+                activeBackgroundTask?.cancel()
+                activeBackgroundTask = nil
+                activeBackgroundKey = nil
+            }
+            let cachedURL = cacheDirectory.appendingPathComponent("\(key).m4a")
+            if fm.fileExists(atPath: cachedURL.path) {
+                try? fm.removeItem(at: cachedURL)
+            }
+        }
+    }
+
     /// Cancels any previous background conversion and builds a seek-indexed lossless ALAC `.m4a`
     /// strictly for the SINGLE active `.flac` track without ever blocking playback.
     func prepareSingleTrackInBackground(for sourceURL: URL) {

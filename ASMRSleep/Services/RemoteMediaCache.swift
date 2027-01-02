@@ -26,13 +26,105 @@ struct RemoteDownloadProgress: Sendable {
     }
 }
 
-enum OfflineWorkCacheStatus: Equatable {
-    case notCached
-    case cachedAudioOnly
-    case cachedComplete
+struct OfflineWorkCacheState: Equatable {
+    let mainAudioCached: Bool
+    let bonusAudioCached: Bool
+    let mainVideoCached: Bool
+    let bonusVideoCached: Bool
+    let hasMainTracks: Bool
+    let hasBonusTracks: Bool
+    let hasVideos: Bool
+    let bonusLabel: String
+    let isPinned: Bool
+    let cachedTrackCount: Int
+    let totalTrackCount: Int
+    let cachedBytes: Int64
 
+    static let empty = OfflineWorkCacheState(
+        mainAudioCached: false,
+        bonusAudioCached: false,
+        mainVideoCached: false,
+        bonusVideoCached: false,
+        hasMainTracks: true,
+        hasBonusTracks: false,
+        hasVideos: false,
+        bonusLabel: "附錄",
+        isPinned: false,
+        cachedTrackCount: 0,
+        totalTrackCount: 0,
+        cachedBytes: 0
+    )
+
+    static let localComplete = OfflineWorkCacheState(
+        mainAudioCached: true,
+        bonusAudioCached: true,
+        mainVideoCached: true,
+        bonusVideoCached: true,
+        hasMainTracks: true,
+        hasBonusTracks: false,
+        hasVideos: false,
+        bonusLabel: "附錄",
+        isPinned: true,
+        cachedTrackCount: 0,
+        totalTrackCount: 0,
+        cachedBytes: 0
+    )
+
+    /// True when the work's primary tracks are completely offline-pinned.
     var isCached: Bool {
-        self != .notCached
+        if hasMainTracks {
+            return mainAudioCached
+        }
+        return hasBonusTracks && bonusAudioCached
+    }
+
+    /// True if ANY track/video/file of this work is stored on disk (even partially cached or auto-cached while playing!).
+    var hasAnyCachedFiles: Bool {
+        cachedTrackCount > 0 || cachedBytes > 0 || isPinned
+    }
+
+    var isFullyCached: Bool {
+        let mainOK = !hasMainTracks || (mainAudioCached && mainVideoCached)
+        let bonusOK = !hasBonusTracks || (bonusAudioCached && bonusVideoCached)
+        return isCached && mainOK && bonusOK
+    }
+
+    func isSelectionAlreadyCached(includeBonus: Bool, includeVideos: Bool) -> Bool {
+        let needMainAudio = hasMainTracks
+        let needBonusAudio = hasBonusTracks && (includeBonus || !hasMainTracks)
+        if needMainAudio && !mainAudioCached { return false }
+        if needBonusAudio && !bonusAudioCached { return false }
+        if includeVideos {
+            if needMainAudio && !mainVideoCached { return false }
+            if needBonusAudio && !bonusVideoCached { return false }
+        }
+        return needMainAudio || needBonusAudio
+    }
+
+    var pillLabel: String {
+        if !isCached {
+            if cachedTrackCount > 0 && totalTrackCount > 0 {
+                return "已快取部分（\(cachedTrackCount)/\(totalTrackCount) 軌）· 點擊管理"
+            }
+            if hasAnyCachedFiles {
+                return "已有部分快取 · 點擊管理"
+            }
+            return "遠端伺服器 · 點擊快取離線"
+        }
+        if isFullyCached {
+            return "已完整離線快取"
+        }
+        var parts: [String] = []
+        if hasMainTracks && mainAudioCached {
+            parts.append(hasBonusTracks ? "本篇音軌" : "音軌")
+        }
+        if hasBonusTracks && bonusAudioCached {
+            parts.append(bonusLabel)
+        }
+        if hasVideos && ((hasMainTracks && mainVideoCached) || (hasBonusTracks && bonusVideoCached)) {
+            parts.append("影片")
+        }
+        return parts.isEmpty ? "已離線快取" : "已離線快取（\(parts.joined(separator: "＋"))）"
     }
 }
 
@@ -56,7 +148,7 @@ final class RemoteCacheObserver: ObservableObject {
 
     @Published private(set) var pinnedWorkIDs: Set<String> = []
     @Published private(set) var pinnedWorkFilesSnapshot: [String: Set<String>] = [:]
-    @Published private(set) var cachedOfflineStatusByWorkID: [String: OfflineWorkCacheStatus] = [:]
+    @Published private(set) var cachedOfflineStateByWorkID: [String: OfflineWorkCacheState] = [:]
     @Published private(set) var downloadingWorkID: String?
     @Published private(set) var downloadingWorkProgress: Double = 0
     @Published private(set) var downloadingWorkStatus: String?
@@ -65,7 +157,7 @@ final class RemoteCacheObserver: ObservableObject {
     private var offlineWorkTask: Task<Void, Never>?
     private var bgTaskID: UIBackgroundTaskIdentifier = .invalid
     /// If iOS ever interrupts a multi-file offline cache while in background (e.g. FTP), auto-resumes when returning to app!
-    private var pendingResumeJob: (work: WorkItem, preferredAudio: AudioSourceType, includeVideos: Bool)?
+    private var pendingResumeJob: (work: WorkItem, preferredAudio: AudioSourceType, includeVideos: Bool, includeBonus: Bool)?
 
     private init() {
         let saved = UserDefaults.standard.integer(forKey: Self.maxCacheGBKey)
@@ -106,7 +198,12 @@ final class RemoteCacheObserver: ObservableObject {
     private func resumePendingOfflineJobIfNeeded() {
         guard offlineWorkTask == nil, let job = pendingResumeJob else { return }
         pendingResumeJob = nil
-        startOfflineDownload(for: job.work, preferredAudio: job.preferredAudio, includeVideos: job.includeVideos)
+        startOfflineDownload(
+            for: job.work,
+            preferredAudio: job.preferredAudio,
+            includeVideos: job.includeVideos,
+            includeBonus: job.includeBonus
+        )
     }
 
     var totalCacheBytes: Int64 {
@@ -130,66 +227,150 @@ final class RemoteCacheObserver: ObservableObject {
     }
 
     /// O(1) main-thread-safe read for SwiftUI `body` (NEVER performs disk I/O or SHA256 during view rendering!).
-    func cachedOfflineStatus(for workID: String) -> OfflineWorkCacheStatus {
-        if let cached = cachedOfflineStatusByWorkID[workID] {
+    func cachedOfflineState(for workID: String) -> OfflineWorkCacheState {
+        if let cached = cachedOfflineStateByWorkID[workID] {
             return cached
         }
-        return pinnedWorkIDs.contains(workID) ? .cachedAudioOnly : .notCached
+        return .empty
     }
 
-    /// Computes exact offline cache state off the main thread and updates `cachedOfflineStatusByWorkID`.
+    private nonisolated static func computeOfflineState(
+        isPinned: Bool,
+        mainAudioURLs: [URL],
+        bonusAudioURLs: [URL],
+        mainVideoURLs: [URL],
+        bonusVideoURLs: [URL],
+        allRemoteMediaURLs: [URL],
+        bonusLabel: String
+    ) -> OfflineWorkCacheState {
+        let hasMain = !mainAudioURLs.isEmpty
+        let hasBonus = !bonusAudioURLs.isEmpty
+        let hasVids = !mainVideoURLs.isEmpty || !bonusVideoURLs.isEmpty
+
+        let allTrackURLs = mainAudioURLs + bonusAudioURLs
+        let cachedTracks = allTrackURLs.reduce(0) { count, url in
+            count + (RemoteMediaCache.cachedMediaFileURLSync(for: url) != nil ? 1 : 0)
+        }
+
+        // Compute exact disk bytes occupied by any cached audio/video/subtitle of this work
+        var seenLocalPaths = Set<String>()
+        var bytes: Int64 = 0
+        for url in allRemoteMediaURLs {
+            if let local = RemoteMediaCache.cachedMediaFileURLSync(for: url),
+               seenLocalPaths.insert(local.path).inserted {
+                if let sz = try? local.resourceValues(forKeys: [.fileSizeKey]).fileSize {
+                    bytes += Int64(sz)
+                }
+            }
+        }
+
+        guard isPinned else {
+            return OfflineWorkCacheState(
+                mainAudioCached: false,
+                bonusAudioCached: false,
+                mainVideoCached: false,
+                bonusVideoCached: false,
+                hasMainTracks: hasMain,
+                hasBonusTracks: hasBonus,
+                hasVideos: hasVids,
+                bonusLabel: bonusLabel,
+                isPinned: false,
+                cachedTrackCount: cachedTracks,
+                totalTrackCount: allTrackURLs.count,
+                cachedBytes: bytes
+            )
+        }
+
+        let mainAudioOK = hasMain ? mainAudioURLs.allSatisfy { RemoteMediaCache.cachedMediaFileURLSync(for: $0) != nil } : true
+        let bonusAudioOK = hasBonus ? bonusAudioURLs.allSatisfy { RemoteMediaCache.cachedMediaFileURLSync(for: $0) != nil } : true
+        let mainVideoOK = mainVideoURLs.isEmpty ? true : mainVideoURLs.allSatisfy { RemoteMediaCache.cachedMediaFileURLSync(for: $0) != nil }
+        let bonusVideoOK = bonusVideoURLs.isEmpty ? true : bonusVideoURLs.allSatisfy { RemoteMediaCache.cachedMediaFileURLSync(for: $0) != nil }
+
+        return OfflineWorkCacheState(
+            mainAudioCached: hasMain && mainAudioOK,
+            bonusAudioCached: hasBonus ? bonusAudioOK : true,
+            mainVideoCached: mainVideoOK,
+            bonusVideoCached: bonusVideoOK,
+            hasMainTracks: hasMain,
+            hasBonusTracks: hasBonus,
+            hasVideos: hasVids,
+            bonusLabel: bonusLabel,
+            isPinned: true,
+            cachedTrackCount: cachedTracks,
+            totalTrackCount: allTrackURLs.count,
+            cachedBytes: bytes
+        )
+    }
+
+    private nonisolated static func collectAllRemoteMediaURLs(in work: WorkItem) -> [URL] {
+        var result: [URL] = []
+        var seen = Set<String>()
+        func add(_ url: URL) {
+            guard url.isRemoteASMRURL, seen.insert(url.absoluteString).inserted else { return }
+            result.append(url)
+        }
+        for track in work.tracks {
+            for u in track.audioURLs.values { add(u) }
+            for v in track.videoVariants { add(v.url) }
+            for s in track.subtitles { add(s.url) }
+        }
+        for v in work.allVideos { add(v.url) }
+        for s in work.allSubtitles { add(s.url) }
+        return result
+    }
+
+    /// Computes exact offline cache state off the main thread and updates `cachedOfflineStateByWorkID`.
     func refreshOfflineStatus(for work: WorkItem, preferredAudio: AudioSourceType) {
         guard work.isRemote else {
-            cachedOfflineStatusByWorkID[work.id] = .cachedComplete
+            cachedOfflineStateByWorkID[work.id] = .localComplete
             return
         }
         let workID = work.id
         let isPinned = pinnedWorkIDs.contains(workID)
-        let audioURLs: [URL] = work.tracks.compactMap { $0.resolvedAudio(preferred: preferredAudio)?.url }.filter { $0.isRemoteASMRURL }
-        let videoURLs: [URL] = work.tracks.flatMap { $0.videoVariants.map(\.url) }.filter { $0.isRemoteASMRURL }
+        let mainTracks = work.mainTracks
+        let bonusTracks = work.bonusTracks
+        let mainAudioURLs = mainTracks.compactMap { $0.resolvedAudio(preferred: preferredAudio)?.url }.filter { $0.isRemoteASMRURL }
+        let bonusAudioURLs = bonusTracks.compactMap { $0.resolvedAudio(preferred: preferredAudio)?.url }.filter { $0.isRemoteASMRURL }
+        let mainVideoURLs = mainTracks.flatMap { $0.videoVariants.map(\.url) }.filter { $0.isRemoteASMRURL }
+        let bonusVideoURLs = bonusTracks.flatMap { $0.videoVariants.map(\.url) }.filter { $0.isRemoteASMRURL }
+        let allRemote = Self.collectAllRemoteMediaURLs(in: work)
+        let bonusLabel = work.bonusSectionDisplayName
 
         Task.detached(priority: .utility) {
-            let status: OfflineWorkCacheStatus
-            if !isPinned || audioURLs.isEmpty {
-                status = .notCached
-            } else {
-                let allAudio = audioURLs.allSatisfy { RemoteMediaCache.cachedMediaFileURLSync(for: $0) != nil }
-                if !allAudio {
-                    status = .notCached
-                } else if videoURLs.isEmpty {
-                    status = .cachedComplete
-                } else {
-                    let allVideos = videoURLs.allSatisfy { RemoteMediaCache.cachedMediaFileURLSync(for: $0) != nil }
-                    status = allVideos ? .cachedComplete : .cachedAudioOnly
-                }
-            }
+            let state = Self.computeOfflineState(
+                isPinned: isPinned,
+                mainAudioURLs: mainAudioURLs,
+                bonusAudioURLs: bonusAudioURLs,
+                mainVideoURLs: mainVideoURLs,
+                bonusVideoURLs: bonusVideoURLs,
+                allRemoteMediaURLs: allRemote,
+                bonusLabel: bonusLabel
+            )
             await MainActor.run {
-                RemoteCacheObserver.shared.cachedOfflineStatusByWorkID[workID] = status
+                RemoteCacheObserver.shared.cachedOfflineStateByWorkID[workID] = state
             }
         }
     }
 
     /// Returns exact offline cache state for a remote work (used on explicit button taps, never inside `body`).
-    func offlineCacheStatus(for work: WorkItem, preferredAudio: AudioSourceType) -> OfflineWorkCacheStatus {
-        guard work.isRemote else { return .cachedComplete }
-        guard pinnedWorkIDs.contains(work.id) else { return .notCached }
-
-        let audioURLs: [URL] = work.tracks.compactMap { $0.resolvedAudio(preferred: preferredAudio)?.url }.filter { $0.isRemoteASMRURL }
-        guard !audioURLs.isEmpty else { return .notCached }
-        let allAudioCached = audioURLs.allSatisfy { RemoteMediaCache.cachedMediaFileURLSync(for: $0) != nil }
-        guard allAudioCached else { return .notCached }
-
-        let videoURLs: [URL] = work.tracks.flatMap { $0.videoVariants.map(\.url) }.filter { $0.isRemoteASMRURL }
-        if videoURLs.isEmpty {
-            return .cachedComplete
-        }
-        let allVideosCached = videoURLs.allSatisfy { RemoteMediaCache.cachedMediaFileURLSync(for: $0) != nil }
-        return allVideosCached ? .cachedComplete : .cachedAudioOnly
+    func offlineCacheState(for work: WorkItem, preferredAudio: AudioSourceType) -> OfflineWorkCacheState {
+        guard work.isRemote else { return .localComplete }
+        let mainTracks = work.mainTracks
+        let bonusTracks = work.bonusTracks
+        return Self.computeOfflineState(
+            isPinned: pinnedWorkIDs.contains(work.id),
+            mainAudioURLs: mainTracks.compactMap { $0.resolvedAudio(preferred: preferredAudio)?.url }.filter { $0.isRemoteASMRURL },
+            bonusAudioURLs: bonusTracks.compactMap { $0.resolvedAudio(preferred: preferredAudio)?.url }.filter { $0.isRemoteASMRURL },
+            mainVideoURLs: mainTracks.flatMap { $0.videoVariants.map(\.url) }.filter { $0.isRemoteASMRURL },
+            bonusVideoURLs: bonusTracks.flatMap { $0.videoVariants.map(\.url) }.filter { $0.isRemoteASMRURL },
+            allRemoteMediaURLs: Self.collectAllRemoteMediaURLs(in: work),
+            bonusLabel: work.bonusSectionDisplayName
+        )
     }
 
     func clearAllMediaAndAlacCache() async {
         cancelOfflineWorkDownload()
-        cachedOfflineStatusByWorkID.removeAll()
+        cachedOfflineStateByWorkID.removeAll()
         OfflinePinnedCatalogStore.clearAll()
         await RemoteMediaCache.shared.clearAllMediaCache()
         await LosslessAlacCache.shared.clearAll()
@@ -197,10 +378,28 @@ final class RemoteCacheObserver: ObservableObject {
     }
 
     func removeOfflinePin(for workID: String) async {
-        cachedOfflineStatusByWorkID[workID] = .notCached
+        if downloadingWorkID == workID {
+            cancelOfflineWorkDownload()
+        }
+        cachedOfflineStateByWorkID[workID] = .empty
         OfflinePinnedCatalogStore.removeWork(workID: workID)
         await RemoteMediaCache.shared.unpinAndRemoveWork(workID: workID)
         await refreshStats()
+    }
+
+    /// Cancels any active download for `work` AND deletes ALL cached media/video/subtitle/ALAC files
+    /// belonging to `work` (whether fully cached, partially cached, or auto-cached from playback!).
+    func removeAllCache(for work: WorkItem, preferredAudio: AudioSourceType) async {
+        if downloadingWorkID == work.id {
+            cancelOfflineWorkDownload()
+        }
+        let remoteURLs = Self.collectAllRemoteMediaURLs(in: work)
+        let localFilesBeforeDelete = remoteURLs.compactMap { RemoteMediaCache.cachedMediaFileURLSync(for: $0) }
+        OfflinePinnedCatalogStore.removeWork(workID: work.id)
+        await RemoteMediaCache.shared.removeAllFiles(forWorkID: work.id, remoteURLs: remoteURLs)
+        await LosslessAlacCache.shared.removeCachedFiles(for: localFilesBeforeDelete)
+        await refreshStats()
+        refreshOfflineStatus(for: work, preferredAudio: preferredAudio)
     }
 
     func cancelOfflineWorkDownload() {
@@ -213,18 +412,17 @@ final class RemoteCacheObserver: ObservableObject {
         downloadingWorkStatus = nil
     }
 
-    /// Downloads a remote work's tracks (+ subtitles, optionally subtitle videos) for offline playback,
+    /// Downloads a remote work's tracks (+ subtitles, optionally bonus/appendix tracks and subtitle videos) for offline playback,
     /// skipping already-cached files and incrementally pinning each file so rolling eviction never deletes them mid-download!
     func startOfflineDownload(
         for work: WorkItem,
         preferredAudio: AudioSourceType,
-        includeVideos: Bool
+        includeVideos: Bool,
+        includeBonus: Bool = true
     ) {
-        let currentStatus = offlineCacheStatus(for: work, preferredAudio: preferredAudio)
-        if currentStatus == .cachedComplete {
-            return
-        }
-        if currentStatus == .cachedAudioOnly && !includeVideos {
+        let currentState = offlineCacheState(for: work, preferredAudio: preferredAudio)
+        if currentState.isSelectionAlreadyCached(includeBonus: includeBonus, includeVideos: includeVideos) {
+            cachedOfflineStateByWorkID[work.id] = currentState
             return
         }
 
@@ -243,10 +441,17 @@ final class RemoteCacheObserver: ObservableObject {
             urlsToFetch.append(url)
         }
 
+        let targetTracks: [TrackItem]
+        if includeBonus || work.mainTracks.isEmpty {
+            targetTracks = work.tracks
+        } else {
+            targetTracks = work.mainTracks
+        }
+
         if let cover = work.coverImageURL {
             appendIfRemote(cover)
         }
-        for track in work.tracks {
+        for track in targetTracks {
             if let resolved = track.resolvedAudio(preferred: preferredAudio) {
                 appendIfRemote(resolved.url)
             }
@@ -259,8 +464,10 @@ final class RemoteCacheObserver: ObservableObject {
                 }
             }
         }
-        for sub in work.allSubtitles {
-            appendIfRemote(sub.url)
+        if includeBonus || !work.hasBonusTracks {
+            for sub in work.allSubtitles {
+                appendIfRemote(sub.url)
+            }
         }
 
         let totalCount = max(urlsToFetch.count, 1)
@@ -385,7 +592,7 @@ final class RemoteCacheObserver: ObservableObject {
             }
 
             if hadBackgroundInterrupt {
-                self?.pendingResumeJob = (work: work, preferredAudio: preferredAudio, includeVideos: includeVideos)
+                self?.pendingResumeJob = (work: work, preferredAudio: preferredAudio, includeVideos: includeVideos, includeBonus: includeBonus)
                 self?.downloadingWorkStatus = "背景暫停（返回 App 自動續傳）"
                 self?.offlineWorkTask = nil
                 self?.endOfflineBackgroundTask()
@@ -782,6 +989,28 @@ actor RemoteMediaCache {
                 try? fm.removeItem(at: offlineDir.appendingPathComponent(f))
                 try? fm.removeItem(at: cacheDir.appendingPathComponent(f))
             }
+        }
+    }
+
+    /// Cancels any active tasks for `remoteURLs` and removes EVERY cached file for this work from BOTH offline & rolling caches.
+    func removeAllFiles(forWorkID workID: String, remoteURLs: [URL]) {
+        var fileNames = pinnedWorkFiles.removeValue(forKey: workID) ?? []
+        savePinnedMap()
+
+        for url in remoteURLs {
+            let key = url.absoluteString
+            if let task = activeMediaTasks.removeValue(forKey: key) {
+                task.cancel()
+            }
+            fileNames.insert(Self.hashedFileName(for: url))
+        }
+
+        let offlineDir = Self.offlineMediaDirectory
+        let cacheDir = Self.mediaCacheDirectory
+        let fm = FileManager.default
+        for name in fileNames {
+            try? fm.removeItem(at: offlineDir.appendingPathComponent(name))
+            try? fm.removeItem(at: cacheDir.appendingPathComponent(name))
         }
     }
 
